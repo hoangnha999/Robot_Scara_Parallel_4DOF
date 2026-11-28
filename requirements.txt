@@ -1,0 +1,10 @@
+# PLC Communication
+python-snap7>=1.3
+
+# Computer Vision
+opencv-python>=4.8
+numpy>=1.24
+Pillow>=10
+
+# Optional: For camera calibration
+scikit-image>=0.21

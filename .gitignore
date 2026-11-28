@@ -1,4 +1,30 @@
+# Python
 __pycache__/
 *.py[cod]
+*.so
+.Python
+*.egg-info/
+dist/
+build/
+
+# Virtual Environment
 .venv/
 venv/
+ENV/
+env/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Configuration & Cache
+*.json
+!*.example.json
+.DS_Store
+
+# OS
+Thumbs.db
+

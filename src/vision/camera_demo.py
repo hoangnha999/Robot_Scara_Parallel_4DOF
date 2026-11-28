@@ -1,4 +1,4 @@
-from astra_camera import AstraCamera
+from .astra_camera import AstraCamera
 
 import cv2
 
