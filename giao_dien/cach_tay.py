@@ -10,6 +10,11 @@ import json
 import tkinter as tk
 from pathlib import Path
 from tkinter import messagebox, ttk
+import sys
+
+import cv2
+import numpy as np
+from PIL import Image, ImageTk
 
 from plc_s7 import (
     AXES,
@@ -21,6 +26,7 @@ from plc_s7 import (
 )
 
 POINTS_PATH = Path(__file__).with_name("diem_hoc.json")
+CALIB_PATH = Path(__file__).with_name("hieu_chuan_camera.json")
 POLL_MS = 200
 JOG_TICK_MS = 120
 
@@ -59,11 +65,24 @@ class TeachPendant(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
         self.title("Cách tay robot SCARA 4DOF — S7-1200")
-        self.geometry("1100x720")
-        self.minsize(980, 640)
+        self.geometry("1500x760")
+        self.minsize(1280, 680)
         self.configure(bg="#1b1f24")
 
         self.plc = S7Robot()
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "vision"))
+        from astra_camera import AstraCamera
+
+        self.camera = AstraCamera()
+        self.camera_frame = None
+        self.depth_frame = None
+        self.camera_photo = None
+        self.camera_opened = False
+        self.roi_start = None
+        self.roi_end = None
+        self.last_object_px = None
+        self.last_world_xy = None
+        self.calibration = self._load_calibration()
         self.actual = ActualPose.zeros()
         self.command = {axis: 0.0 for axis in AXES}
         self.points = _load_points()
@@ -80,6 +99,17 @@ class TeachPendant(tk.Tk):
         self.step_var = tk.StringVar(value="1.0")
         self.mode_var = tk.StringVar(value="cartesian")
         self.point_name = tk.StringVar(value="P1")
+        self.camera_status = tk.StringVar(value="Camera chưa mở")
+        self.hsv_h = tk.IntVar(value=20)
+        self.hsv_s = tk.IntVar(value=100)
+        self.hsv_v = tk.IntVar(value=100)
+        self.calib_x = tk.StringVar(value="0")
+        self.calib_y = tk.StringVar(value="0")
+        self.calib_z = tk.StringVar(value="0")
+        self.world_x = tk.StringVar(value="-")
+        self.world_y = tk.StringVar(value="-")
+        self.world_z = tk.StringVar(value="-")
+        self.send_z = tk.StringVar(value="100")
         self.status_var = tk.StringVar(value="Chưa kết nối — đang mô phỏng trên máy tính")
         self.plc_flags = tk.StringVar(value="PLC: —")
 
@@ -119,16 +149,18 @@ class TeachPendant(tk.Tk):
         root.pack(fill="both", expand=True)
         root.columnconfigure(0, weight=3)
         root.columnconfigure(1, weight=2)
+        root.columnconfigure(2, weight=3)
         root.rowconfigure(1, weight=1)
         root.rowconfigure(2, weight=0)
 
         header = ttk.Frame(root)
-        header.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 10))
+        header.grid(row=0, column=0, columnspan=3, sticky="ew", pady=(0, 10))
         ttk.Label(header, text="Cách tay robot — học điểm", style="Title.TLabel").pack(side="left")
         ttk.Label(header, textvariable=self.status_var).pack(side="right")
 
         self._build_pose(root)
         self._build_points(root)
+        self._build_vision(root)
         self._build_jog(root)
         self._build_link(root)
 
@@ -183,6 +215,58 @@ class TeachPendant(tk.Tk):
         ttk.Button(form, text="Học điểm", command=self._teach).pack(side="left", padx=2)
         ttk.Button(form, text="Xóa", command=self._delete_point).pack(side="left", padx=2)
         ttk.Button(form, text="Chạy tới điểm", command=self._move_to_point).pack(side="left", padx=2)
+
+    def _build_vision(self, root: ttk.Frame) -> None:
+        card = self._card(root, "Camera Astra — vị trí vật/ROI")
+        card.grid(row=1, column=2, sticky="nsew", padx=(8, 0))
+
+        controls = ttk.Frame(card, style="Card.TFrame")
+        controls.pack(fill="x")
+        ttk.Button(controls, text="Mở camera", command=self._open_camera).pack(side="left")
+        ttk.Button(controls, text="Dừng camera", command=self._close_camera).pack(side="left", padx=6)
+        ttk.Button(controls, text="Chọn lại ROI", command=self._clear_roi).pack(side="left")
+        ttk.Label(controls, textvariable=self.camera_status, style="Muted.TLabel").pack(side="left", padx=8)
+
+        hsv = ttk.Frame(card, style="Card.TFrame")
+        hsv.pack(fill="x", pady=(6, 4))
+        ttk.Label(hsv, text="Hue vật", style="Card.TLabel").pack(side="left")
+        tk.Scale(hsv, from_=0, to=179, variable=self.hsv_h, orient="horizontal",
+                 length=120, bg="#252b33", fg="#e8eef7", highlightthickness=0).pack(side="left")
+        ttk.Label(hsv, text="S tối thiểu", style="Card.TLabel").pack(side="left", padx=(8, 0))
+        tk.Scale(hsv, from_=0, to=255, variable=self.hsv_s, orient="horizontal",
+                 length=100, bg="#252b33", fg="#e8eef7", highlightthickness=0).pack(side="left")
+        ttk.Label(hsv, text="V tối thiểu", style="Card.TLabel").pack(side="left", padx=(8, 0))
+        tk.Scale(hsv, from_=0, to=255, variable=self.hsv_v, orient="horizontal",
+                 length=100, bg="#252b33", fg="#e8eef7", highlightthickness=0).pack(side="left")
+
+        self.camera_label = tk.Label(card, bg="#101318")
+        self.camera_label.pack(pady=4)
+        self.camera_label.bind("<ButtonPress-1>", self._roi_press)
+        self.camera_label.bind("<B1-Motion>", self._roi_drag)
+        self.camera_label.bind("<ButtonRelease-1>", self._roi_release)
+
+        values = ttk.Frame(card, style="Card.TFrame")
+        values.pack(fill="x")
+        for label, var in (
+            ("X robot", self.world_x),
+            ("Y robot", self.world_y),
+            ("Z/depth", self.world_z),
+        ):
+            ttk.Label(values, text=label, style="Muted.TLabel").pack(side="left")
+            ttk.Label(values, textvariable=var, style="Card.TLabel").pack(side="left", padx=(4, 10))
+
+        calib = ttk.Frame(card, style="Card.TFrame")
+        calib.pack(fill="x", pady=(4, 0))
+        for label, var, width in (
+            ("X mm", self.calib_x, 7),
+            ("Y mm", self.calib_y, 7),
+            ("Z mm", self.calib_z, 7),
+            ("Chạy Z", self.send_z, 7),
+        ):
+            ttk.Label(calib, text=label, style="Card.TLabel").pack(side="left")
+            ttk.Entry(calib, textvariable=var, width=width).pack(side="left", padx=(2, 6))
+        ttk.Button(calib, text="Lưu hiệu chuẩn", command=self._save_calibration_point).pack(side="left")
+        ttk.Button(calib, text="Gửi vị trí tới PLC", command=self._send_vision_position).pack(side="left", padx=6)
 
     def _build_jog(self, root: ttk.Frame) -> None:
         card = self._card(root, "Cách tay")
@@ -276,6 +360,182 @@ class TeachPendant(tk.Tk):
 
     def _step(self) -> float:
         return abs(float(self.step_var.get().replace(",", ".")))
+
+    def _load_calibration(self) -> dict:
+        if not CALIB_PATH.exists():
+            return {"points": []}
+        try:
+            data = json.loads(CALIB_PATH.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("points"), list):
+                return data
+        except (OSError, json.JSONDecodeError):
+            pass
+        return {"points": []}
+
+    def _save_calibration_point(self) -> None:
+        if self.last_object_px is None:
+            messagebox.showwarning("Hiệu chuẩn", "Chưa phát hiện vật trong ROI.")
+            return
+        try:
+            x = float(self.calib_x.get().replace(",", "."))
+            y = float(self.calib_y.get().replace(",", "."))
+        except ValueError:
+            messagebox.showwarning("Hiệu chuẩn", "Nhập tọa độ X/Y bằng số.")
+            return
+        px, py = self.last_object_px
+        self.calibration["points"].append({"px": px, "py": py, "x": x, "y": y})
+        CALIB_PATH.write_text(
+            json.dumps(self.calibration, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        self._log(f"Đã lưu hiệu chuẩn #{len(self.calibration['points'])}: pixel({px:.0f},{py:.0f}) -> mm({x:.1f},{y:.1f}).")
+
+    def _pixel_to_world(self, px: float, py: float) -> tuple[float, float] | None:
+        points = self.calibration.get("points", [])
+        if len(points) < 3:
+            return None
+        a = np.array([[p["px"], p["py"], 1.0] for p in points], dtype=float)
+        b = np.array([[p["x"], p["y"]] for p in points], dtype=float)
+        try:
+            coeff, _ = np.linalg.lstsq(a, b, rcond=None)
+        except np.linalg.LinAlgError:
+            return None
+        result = np.array([px, py, 1.0]) @ coeff
+        return float(result[0]), float(result[1])
+
+    def _open_camera(self) -> None:
+        if self.camera_opened:
+            return
+        try:
+            backend = self.camera.open()
+        except Exception as exc:
+            self.camera_status.set("Không mở được camera")
+            messagebox.showerror("Camera Astra", str(exc))
+            return
+        self.camera_opened = True
+        self.camera_status.set(f"Đang chạy — {backend}")
+        self._log(f"Đã mở camera: {backend}.")
+        self._update_camera()
+
+    def _close_camera(self) -> None:
+        if not self.camera_opened:
+            return
+        self.camera_opened = False
+        self.camera.close()
+        self.camera_status.set("Camera đã dừng")
+        self.camera_label.configure(image="")
+
+    def _clear_roi(self) -> None:
+        self.roi_start = None
+        self.roi_end = None
+        self.last_object_px = None
+        self._log("Đã xóa ROI.")
+
+    def _roi_press(self, event: tk.Event) -> None:
+        self.roi_start = (event.x, event.y)
+        self.roi_end = (event.x, event.y)
+
+    def _roi_drag(self, event: tk.Event) -> None:
+        self.roi_end = (event.x, event.y)
+
+    def _roi_release(self, event: tk.Event) -> None:
+        self.roi_end = (event.x, event.y)
+
+    def _update_camera(self) -> None:
+        if not self.camera_opened:
+            return
+        try:
+            frame, depth = self.camera.read()
+        except Exception as exc:
+            self.camera_opened = False
+            self.camera_status.set("Camera bị ngắt")
+            self._log(str(exc))
+            return
+
+        frame = cv2.resize(frame, (640, 480))
+        hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+        hue = self.hsv_h.get()
+        lower = np.array([max(0, hue - 12), self.hsv_s.get(), self.hsv_v.get()], dtype=np.uint8)
+        upper = np.array([min(179, hue + 12), 255, 255], dtype=np.uint8)
+        mask = cv2.inRange(hsv, lower, upper)
+
+        x0, y0, x1, y1 = 0, 0, 640, 480
+        if self.roi_start and self.roi_end:
+            x0 = max(0, min(self.roi_start[0], self.roi_end[0]))
+            y0 = max(0, min(self.roi_start[1], self.roi_end[1]))
+            x1 = min(640, max(self.roi_start[0], self.roi_end[0]))
+            y1 = min(480, max(self.roi_start[1], self.roi_end[1]))
+            cv2.rectangle(frame, (x0, y0), (x1, y1), (70, 180, 255), 2)
+            roi_mask = np.zeros_like(mask)
+            roi_mask[y0:y1, x0:x1] = mask[y0:y1, x0:x1]
+            mask = roi_mask
+
+        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if contours:
+            contour = max(contours, key=cv2.contourArea)
+            area = cv2.contourArea(contour)
+            if area >= 150:
+                px, py, pw, ph = cv2.boundingRect(contour)
+                center_x = px + pw / 2
+                center_y = py + ph / 2
+                self.last_object_px = (center_x, center_y)
+                cv2.rectangle(frame, (px, py), (px + pw, py + ph), (0, 255, 0), 2)
+                cv2.circle(frame, (int(center_x), int(center_y)), 5, (0, 0, 255), -1)
+
+                world = self._pixel_to_world(center_x, center_y)
+                if world:
+                    self.world_x.set(f"{world[0]:.1f}")
+                    self.world_y.set(f"{world[1]:.1f}")
+                else:
+                    self.world_x.set("-")
+                    self.world_y.set("-")
+
+                if depth is not None:
+                    cy = min(depth.shape[0] - 1, max(0, int(center_y * depth.shape[0] / 480)))
+                    cx = min(depth.shape[1] - 1, max(0, int(center_x * depth.shape[1] / 640)))
+                    patch = depth[max(0, cy - 5):cy + 6, max(0, cx - 5):cx + 6]
+                    valid = patch[(patch > 100) & (patch < 3000)]
+                    if valid.size:
+                        z_mm = float(np.median(valid))
+                        self.world_z.set(f"{z_mm:.0f} mm")
+                    else:
+                        self.world_z.set("-")
+                else:
+                    self.world_z.set("-")
+
+        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        image = ImageTk.PhotoImage(Image.fromarray(rgb))
+        self.camera_photo = image
+        self.camera_label.configure(image=image)
+        self.after(100, self._update_camera)
+
+    def _send_vision_position(self) -> None:
+        if self.last_object_px is None:
+            messagebox.showwarning("Camera", "Chưa phát hiện vật trong ROI.")
+            return
+        world = self._pixel_to_world(*self.last_object_px)
+        if world is None:
+            messagebox.showwarning(
+                "Hiệu chuẩn",
+                "Cần ít nhất 3 điểm hiệu chuẩn trước khi gửi vị trí.",
+            )
+            return
+        try:
+            z = float(self.send_z.get().replace(",", "."))
+        except ValueError:
+            messagebox.showwarning("Camera", "Tọa độ Z gửi tới phải là số.")
+            return
+        self.command["X"] = world[0]
+        self.command["Y"] = world[1]
+        self.command["Z"] = z
+        self.command["C"] = 0.0
+        self._show_pose()
+        self._log(f"Gửi từ camera tới PLC: X={world[0]:.1f}, Y={world[1]:.1f}, Z={z:.1f}.")
+        if self._connected:
+            self._pulse(move=True)
+        else:
+            self.actual.values = {axis: self.command[axis] for axis in AXES}
+            self._show_pose()
 
     def _show_pose(self) -> None:
         for axis in AXES:
@@ -552,6 +812,8 @@ class TeachPendant(tk.Tk):
     def _on_close(self) -> None:
         self._jog_end()
         self.plc.disconnect()
+        if self.camera_opened:
+            self.camera.close()
         self.destroy()
 
 

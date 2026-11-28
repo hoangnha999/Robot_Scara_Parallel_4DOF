@@ -1,28 +1,29 @@
+from astra_camera import AstraCamera
+
 import cv2
 
 
 def main() -> None:
-    camera = cv2.VideoCapture(0)
-
-    if not camera.isOpened():
-        print("Khong mo duoc camera. Kiem tra camera dang duoc bat va khong bi ung dung khac su dung.")
+    camera = AstraCamera()
+    try:
+        backend = camera.open()
+    except RuntimeError as exc:
+        print(exc)
         return
 
-    print("Camera da mo. Nhan 'q' hoac 'Esc' de thoat.")
-
+    print(f"Da mo: {backend}. Nhấn q hoac Esc de thoat.")
     try:
         while True:
-            opened, frame = camera.read()
-            if not opened:
-                print("Khong doc duoc khung hinh tu camera.")
-                break
-
-            cv2.imshow("Vision - Camera", frame)
+            frame, depth = camera.read()
+            cv2.imshow("Vision - Astra/Camera", frame)
+            if depth is not None:
+                depth_view = cv2.convertScaleAbs(depth, alpha=0.05)
+                cv2.imshow("Vision - Depth", depth_view)
             key = cv2.waitKey(1) & 0xFF
             if key == ord("q") or key == 27:
                 break
     finally:
-        camera.release()
+        camera.close()
         cv2.destroyAllWindows()
 
 
