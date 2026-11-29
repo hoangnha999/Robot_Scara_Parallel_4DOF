@@ -167,7 +167,7 @@ class S7Robot:
             import snap7
         except ImportError as exc:
             raise RuntimeError(
-                "Chua cai python-snap7. Trong thu muc giao_dien chay: "
+                "Chua cai python-snap7. Chay: "
                 "py -m pip install python-snap7"
             ) from exc
 

@@ -1,409 +1,284 @@
-"""Giao dien cach tay robot SCARA song song 4 bac.
-
-Hien toa do thuc/lenh, jog tung truc, hoc diem, ket noi S7-1200 qua Snap7.
-Chay: py cach_tay.py
-"""
+"""Giao dien camera Astra Pro: khung mau (trai) va khung depth (phai)."""
 
 from __future__ import annotations
 
-import json
+import sys
 import tkinter as tk
+from datetime import datetime
 from pathlib import Path
 from tkinter import messagebox, ttk
-import sys
 
 import cv2
 import numpy as np
 from PIL import Image, ImageTk
 
-from ..plc.s7_controller import (
-    AXES,
-    AXIS_INDEX,
-    DB_STRUCT_NOTE,
-    ActualPose,
-    S7Robot,
-    pack_command,
-)
+from ..plc.s7_controller import S7Robot
+from ..vision.astra_camera import DEPTH_MAX_MM, depth_at
+from ..vision.box_detector import detect_boxes, pixel_to_mm, side_lengths_mm
 
-CONFIG_DIR = Path(__file__).parent.parent.parent / "config"
-CONFIG_DIR.mkdir(exist_ok=True)
-POINTS_PATH = CONFIG_DIR / "learned_points.json"
-CALIB_PATH = CONFIG_DIR / "camera_calib.json"
-POLL_MS = 200
-JOG_TICK_MS = 120
+FRAME_W = 480
+FRAME_H = 360
+BOX_KEYS = ("X", "Y", "Z", "W", "H", "angle")
+BOX_LABELS = {"X": "X =", "Y": "Y =", "Z": "Z =", "W": "Rộng =", "H": "Cao =", "angle": "Góc ="}
+THUMB_W = 320
+THUMB_H = 240
+SNAPSHOT_DIR = Path(__file__).resolve().parents[2] / "Anh_chup"
+POLL_MS = 100
+PLC_POLL_MS = 200
 
-CARTESIAN = ("X", "Y", "Z", "C")
-JOINTS = ("J1", "J2", "J3", "J4")
-UNITS = {"X": "mm", "Y": "mm", "Z": "mm", "C": "°", "J1": "°", "J2": "°", "J3": "°", "J4": "°"}
-
-
-def _load_points() -> list[dict]:
-    if not POINTS_PATH.exists():
-        return []
-    try:
-        data = json.loads(POINTS_PATH.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return []
-    if not isinstance(data, list):
-        return []
-    points = []
-    for item in data:
-        if not isinstance(item, dict) or "name" not in item:
-            continue
-        pose = {axis: float(item.get(axis, 0.0)) for axis in AXES}
-        pose["name"] = str(item["name"])
-        points.append(pose)
-    return points
+BG = "#f3f5f8"
+PANEL = "#ffffff"
+BORDER = "#c5ccd6"
+TEXT = "#1f2937"
+MUTED = "#5b6676"
+ACCENT = "#0b5cad"
+FRAME_BG = "#e6eaf0"
 
 
-def _save_points(points: list[dict]) -> None:
-    POINTS_PATH.write_text(
-        json.dumps(points, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
+def _colorize_depth(depth: np.ndarray) -> np.ndarray:
+    """Map depth (mm) to a BGR image; pixels with no depth stay black."""
+    clipped = np.clip(depth, 0, DEPTH_MAX_MM).astype(np.float32)
+    gray = (clipped / DEPTH_MAX_MM * 255).astype(np.uint8)
+    colored = cv2.applyColorMap(gray, cv2.COLORMAP_JET)
+    colored[depth == 0] = 0
+    return colored
 
 
 class TeachPendant(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
-        self.title("Cách tay robot SCARA 4DOF — S7-1200")
-        self.geometry("1500x760")
-        self.minsize(1280, 680)
-        self.configure(bg="#1b1f24")
+        self.title("Camera Astra Pro — khoảng cách tâm khung")
+        self.configure(bg=BG)
 
-        self.plc = S7Robot()
         sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "vision"))
         from astra_camera import AstraCamera
 
         self.camera = AstraCamera()
-        self.camera_frame = None
-        self.depth_frame = None
-        self.camera_photo = None
         self.camera_opened = False
-        self.roi_start = None
-        self.roi_end = None
-        self.last_object_px = None
-        self.last_world_xy = None
-        self.calibration = self._load_calibration()
-        self.actual = ActualPose.zeros()
-        self.command = {axis: 0.0 for axis in AXES}
-        self.points = _load_points()
-        self._jog_axis: str | None = None
-        self._jog_dir = 0
-        self._jog_job: str | None = None
-        self._pulse_job: str | None = None
-        self._connected = False
-
-        self.ip_var = tk.StringVar(value="192.168.0.1")
-        self.rack_var = tk.StringVar(value="0")
-        self.slot_var = tk.StringVar(value="1")
-        self.db_var = tk.StringVar(value="1")
-        self.step_var = tk.StringVar(value="1.0")
-        self.mode_var = tk.StringVar(value="cartesian")
-        self.point_name = tk.StringVar(value="P1")
+        self.camera_photo = None
+        self.depth_photo = None
         self.camera_status = tk.StringVar(value="Camera chưa mở")
-        self.hsv_h = tk.IntVar(value=20)
-        self.hsv_s = tk.IntVar(value=100)
-        self.hsv_v = tk.IntVar(value=100)
-        self.calib_x = tk.StringVar(value="0")
-        self.calib_y = tk.StringVar(value="0")
-        self.calib_z = tk.StringVar(value="0")
-        self.world_x = tk.StringVar(value="-")
-        self.world_y = tk.StringVar(value="-")
-        self.world_z = tk.StringVar(value="-")
-        self.send_z = tk.StringVar(value="100")
-        self.status_var = tk.StringVar(value="Chưa kết nối — đang mô phỏng trên máy tính")
-        self.plc_flags = tk.StringVar(value="PLC: —")
+        self.center_depth = tk.StringVar(value="-")
+        self.color_res = tk.StringVar(value="-")
+        self.depth_res = tk.StringVar(value="-")
 
-        self._pose_labels: dict[str, tuple[tk.StringVar, tk.StringVar]] = {}
-        self._build_style()
+        self.plc = S7Robot()
+        self._plc_job = None
+        self.plc_ip = tk.StringVar(value="192.168.0.1")
+        self.plc_rack = tk.StringVar(value="0")
+        self.plc_slot = tk.StringVar(value="1")
+        self.plc_db = tk.StringVar(value="1")
+        self.plc_status = tk.StringVar(value="PLC chưa kết nối")
+        self.box_px = {key: tk.StringVar(value="-") for key in BOX_KEYS}
+        self.box_mm = {key: tk.StringVar(value="-") for key in BOX_KEYS}
+        self._plc_state = None
+        self.log_text = None
+        self.last_color = None
+        self.last_depth = None
+        self._box_count = 0
+        self._sheets: dict[str, tk.Toplevel] = {}
         self._build()
-        self._refresh_point_list()
-        self._show_pose()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
-        self.after(POLL_MS, self._poll)
-        self.bind("<KeyPress>", self._key_press)
-        self.bind("<KeyRelease>", self._key_release)
+        self._log("Sẵn sàng. Bấm 'Mở camera' hoặc 'Kết nối PLC'.")
 
-    def _build_style(self) -> None:
-        style = ttk.Style(self)
-        style.theme_use("clam")
-        style.configure(".", background="#1b1f24", foreground="#e8eef7", fieldbackground="#12161b")
-        style.configure("TFrame", background="#1b1f24")
-        style.configure("Card.TFrame", background="#252b33")
-        style.configure("TLabel", background="#1b1f24", foreground="#e8eef7", font=("Segoe UI", 10))
-        style.configure("Card.TLabel", background="#252b33", foreground="#e8eef7", font=("Segoe UI", 10))
-        style.configure("Title.TLabel", background="#1b1f24", foreground="#e8eef7", font=("Segoe UI", 16, "bold"))
-        style.configure("Muted.TLabel", background="#252b33", foreground="#93a1b5", font=("Segoe UI", 9))
-        style.configure("Pose.TLabel", background="#252b33", foreground="#8fb4ff", font=("Consolas", 20, "bold"))
-        style.configure("Cmd.TLabel", background="#252b33", foreground="#e8eef7", font=("Consolas", 14))
-        style.configure("TButton", font=("Segoe UI", 10), padding=6)
-        style.configure("Jog.TButton", font=("Segoe UI", 12, "bold"), padding=8)
-        style.configure("Danger.TButton", font=("Segoe UI", 11, "bold"), padding=8)
-        style.configure("TEntry", fieldbackground="#12161b", foreground="#e8eef7")
-        style.configure("TRadiobutton", background="#252b33", foreground="#e8eef7", font=("Segoe UI", 10))
-        style.configure("Treeview", background="#12161b", fieldbackground="#12161b", foreground="#e8eef7", rowheight=24)
-        style.configure("Treeview.Heading", background="#323a46", foreground="#e8eef7")
-        style.map("Treeview", background=[("selected", "#1f4f8a")])
+    def _log(self, message: str) -> None:
+        if self.log_text is None:
+            return
+        stamp = datetime.now().strftime("%H:%M:%S")
+        self.log_text.configure(state="normal")
+        self.log_text.insert("end", f"[{stamp}] {message}\n")
+        self.log_text.see("end")
+        self.log_text.configure(state="disabled")
+
+    def _open_sheet(self, key: str) -> None:
+        sheet = self._sheets.get(key)
+        if sheet is not None and sheet.winfo_exists():
+            sheet.deiconify()
+            sheet.lift()
+            return
+        cls = {"hardware": HardwareSheet, "snapshot": SnapshotSheet}[key]
+        self._sheets[key] = cls(self)
 
     def _build(self) -> None:
-        root = ttk.Frame(self, padding=12)
-        root.pack(fill="both", expand=True)
-        root.columnconfigure(0, weight=3)
-        root.columnconfigure(1, weight=2)
-        root.columnconfigure(2, weight=3)
-        root.rowconfigure(1, weight=1)
-        root.rowconfigure(2, weight=0)
+        style = ttk.Style(self)
+        style.theme_use("clam")
+        style.configure("TFrame", background=BG)
+        style.configure("TLabel", background=BG, foreground=TEXT, font=("Segoe UI", 10))
+        style.configure("Muted.TLabel", background=BG, foreground=MUTED, font=("Segoe UI", 9))
+        style.configure("Depth.TLabel", background=BG, foreground=ACCENT, font=("Consolas", 14, "bold"))
+        style.configure("TButton", font=("Segoe UI", 10), padding=6, background=PANEL, foreground=TEXT, bordercolor=BORDER)
+        style.map("TButton", background=[("active", "#e2e8f0"), ("pressed", "#cbd5e1")])
+        style.configure("TEntry", fieldbackground=PANEL, foreground=TEXT, bordercolor=BORDER)
+        style.configure("Pose.TLabelframe", background=BG, bordercolor=BORDER, lightcolor=BORDER, darkcolor=BORDER)
+        style.configure("Pose.TLabelframe.Label", background=BG, foreground=ACCENT, font=("Segoe UI", 9, "bold"))
 
-        header = ttk.Frame(root)
-        header.grid(row=0, column=0, columnspan=3, sticky="ew", pady=(0, 10))
-        ttk.Label(header, text="Cách tay robot — học điểm", style="Title.TLabel").pack(side="left")
-        ttk.Label(header, textvariable=self.status_var).pack(side="right")
-
-        self._build_pose(root)
-        self._build_points(root)
-        self._build_vision(root)
-        self._build_jog(root)
-        self._build_link(root)
-
-    def _card(self, parent, title: str) -> ttk.Frame:
-        wrap = ttk.Frame(parent, style="Card.TFrame", padding=12)
-        ttk.Label(wrap, text=title, style="Card.TLabel", font=("Segoe UI", 12, "bold")).pack(anchor="w", pady=(0, 8))
-        return wrap
-
-    def _build_pose(self, root: ttk.Frame) -> None:
-        card = self._card(root, "Tọa độ")
-        card.grid(row=1, column=0, sticky="nsew", padx=(0, 8))
-        grid = ttk.Frame(card, style="Card.TFrame")
-        grid.pack(fill="both", expand=True)
-        ttk.Label(grid, text="Trục", style="Muted.TLabel").grid(row=0, column=0, sticky="w", padx=4)
-        ttk.Label(grid, text="Thực (PLC)", style="Muted.TLabel").grid(row=0, column=1, sticky="e", padx=8)
-        ttk.Label(grid, text="Lệnh", style="Muted.TLabel").grid(row=0, column=2, sticky="e", padx=8)
-        ttk.Label(grid, text="", style="Muted.TLabel").grid(row=0, column=3)
-
-        for row, axis in enumerate(AXES, start=1):
-            actual_var = tk.StringVar(value="0.00")
-            cmd_var = tk.StringVar(value="0.00")
-            self._pose_labels[axis] = (actual_var, cmd_var)
-            ttk.Label(grid, text=axis, style="Card.TLabel", font=("Segoe UI", 14, "bold")).grid(
-                row=row, column=0, sticky="w", pady=3, padx=4
-            )
-            ttk.Label(grid, textvariable=actual_var, style="Pose.TLabel").grid(row=row, column=1, sticky="e", padx=8)
-            ttk.Label(grid, textvariable=cmd_var, style="Cmd.TLabel").grid(row=row, column=2, sticky="e", padx=8)
-            ttk.Label(grid, text=UNITS[axis], style="Muted.TLabel").grid(row=row, column=3, sticky="w")
-        ttk.Label(card, textvariable=self.plc_flags, style="Muted.TLabel").pack(anchor="w", pady=(8, 0))
-
-    def _build_points(self, root: ttk.Frame) -> None:
-        card = self._card(root, "Điểm đã học")
-        card.grid(row=1, column=1, sticky="nsew")
-        cols = ("name", "x", "y", "z", "c")
-        tree = ttk.Treeview(card, columns=cols, show="headings", height=12)
-        tree.heading("name", text="Tên")
-        tree.heading("x", text="X")
-        tree.heading("y", text="Y")
-        tree.heading("z", text="Z")
-        tree.heading("c", text="C")
-        tree.column("name", width=70, anchor="w")
-        for col in ("x", "y", "z", "c"):
-            tree.column(col, width=70, anchor="e")
-        tree.pack(fill="both", expand=True)
-        tree.bind("<<TreeviewSelect>>", self._on_point_select)
-        self.tree = tree
-
-        form = ttk.Frame(card, style="Card.TFrame")
-        form.pack(fill="x", pady=(8, 0))
-        ttk.Label(form, text="Tên điểm", style="Card.TLabel").pack(side="left")
-        ttk.Entry(form, textvariable=self.point_name, width=12).pack(side="left", padx=6)
-        ttk.Button(form, text="Học điểm", command=self._teach).pack(side="left", padx=2)
-        ttk.Button(form, text="Xóa", command=self._delete_point).pack(side="left", padx=2)
-        ttk.Button(form, text="Chạy tới điểm", command=self._move_to_point).pack(side="left", padx=2)
-
-    def _build_vision(self, root: ttk.Frame) -> None:
-        card = self._card(root, "Camera Astra — vị trí vật/ROI")
-        card.grid(row=1, column=2, sticky="nsew", padx=(8, 0))
-
-        controls = ttk.Frame(card, style="Card.TFrame")
-        controls.pack(fill="x")
-        ttk.Button(controls, text="Mở camera", command=self._open_camera).pack(side="left")
-        ttk.Button(controls, text="Dừng camera", command=self._close_camera).pack(side="left", padx=6)
-        ttk.Button(controls, text="Chọn lại ROI", command=self._clear_roi).pack(side="left")
-        ttk.Label(controls, textvariable=self.camera_status, style="Muted.TLabel").pack(side="left", padx=8)
-
-        hsv = ttk.Frame(card, style="Card.TFrame")
-        hsv.pack(fill="x", pady=(6, 4))
-        ttk.Label(hsv, text="Hue vật", style="Card.TLabel").pack(side="left")
-        tk.Scale(hsv, from_=0, to=179, variable=self.hsv_h, orient="horizontal",
-                 length=120, bg="#252b33", fg="#e8eef7", highlightthickness=0).pack(side="left")
-        ttk.Label(hsv, text="S tối thiểu", style="Card.TLabel").pack(side="left", padx=(8, 0))
-        tk.Scale(hsv, from_=0, to=255, variable=self.hsv_s, orient="horizontal",
-                 length=100, bg="#252b33", fg="#e8eef7", highlightthickness=0).pack(side="left")
-        ttk.Label(hsv, text="V tối thiểu", style="Card.TLabel").pack(side="left", padx=(8, 0))
-        tk.Scale(hsv, from_=0, to=255, variable=self.hsv_v, orient="horizontal",
-                 length=100, bg="#252b33", fg="#e8eef7", highlightthickness=0).pack(side="left")
-
-        self.camera_label = tk.Label(card, bg="#101318")
-        self.camera_label.pack(pady=4)
-        self.camera_label.bind("<ButtonPress-1>", self._roi_press)
-        self.camera_label.bind("<B1-Motion>", self._roi_drag)
-        self.camera_label.bind("<ButtonRelease-1>", self._roi_release)
-
-        values = ttk.Frame(card, style="Card.TFrame")
-        values.pack(fill="x")
-        for label, var in (
-            ("X robot", self.world_x),
-            ("Y robot", self.world_y),
-            ("Z/depth", self.world_z),
-        ):
-            ttk.Label(values, text=label, style="Muted.TLabel").pack(side="left")
-            ttk.Label(values, textvariable=var, style="Card.TLabel").pack(side="left", padx=(4, 10))
-
-        calib = ttk.Frame(card, style="Card.TFrame")
-        calib.pack(fill="x", pady=(4, 0))
-        for label, var, width in (
-            ("X mm", self.calib_x, 7),
-            ("Y mm", self.calib_y, 7),
-            ("Z mm", self.calib_z, 7),
-            ("Chạy Z", self.send_z, 7),
-        ):
-            ttk.Label(calib, text=label, style="Card.TLabel").pack(side="left")
-            ttk.Entry(calib, textvariable=var, width=width).pack(side="left", padx=(2, 6))
-        ttk.Button(calib, text="Lưu hiệu chuẩn", command=self._save_calibration_point).pack(side="left")
-        ttk.Button(calib, text="Gửi vị trí tới PLC", command=self._send_vision_position).pack(side="left", padx=6)
-
-    def _build_jog(self, root: ttk.Frame) -> None:
-        card = self._card(root, "Cách tay")
-        card.grid(row=2, column=0, sticky="ew", padx=(0, 8), pady=(8, 0))
-
-        top = ttk.Frame(card, style="Card.TFrame")
-        top.pack(fill="x")
-        ttk.Radiobutton(
-            top, text="Descartes (X Y Z C)", variable=self.mode_var, value="cartesian", command=self._switch_mode
-        ).pack(side="left")
-        ttk.Radiobutton(
-            top, text="Khớp (J1–J4)", variable=self.mode_var, value="joint", command=self._switch_mode
-        ).pack(side="left", padx=12)
-        ttk.Label(top, text="Bước", style="Card.TLabel").pack(side="left", padx=(12, 4))
-        ttk.Entry(top, textvariable=self.step_var, width=8).pack(side="left")
-        ttk.Label(top, text="mm hoặc độ", style="Muted.TLabel").pack(side="left", padx=6)
-
-        self.jog_frame = ttk.Frame(card, style="Card.TFrame")
-        self.jog_frame.pack(fill="x", pady=8)
-        self._switch_mode()
-
-        actions = ttk.Frame(card, style="Card.TFrame")
-        actions.pack(fill="x")
-        ttk.Button(actions, text="DỪNG", style="Danger.TButton", command=self._stop).pack(side="left")
-        ttk.Button(actions, text="Về gốc", command=self._home).pack(side="left", padx=8)
-        ttk.Label(
-            actions,
-            text="Giữ nút hoặc phím mũi tên để jog. Thả ra thì dừng.",
-            style="Muted.TLabel",
-        ).pack(side="left", padx=8)
-
-    def _switch_mode(self) -> None:
-        for child in self.jog_frame.winfo_children():
-            child.destroy()
-        axes = CARTESIAN if self.mode_var.get() == "cartesian" else JOINTS
-        for axis in axes:
-            box = ttk.Frame(self.jog_frame, style="Card.TFrame")
-            box.pack(side="left", padx=6)
-            ttk.Label(box, text=f"{axis} ({UNITS[axis]})", style="Card.TLabel").pack()
-            row = ttk.Frame(box, style="Card.TFrame")
-            row.pack()
-            minus = ttk.Button(row, text=f"{axis} −", style="Jog.TButton", width=8)
-            plus = ttk.Button(row, text=f"{axis} +", style="Jog.TButton", width=8)
-            minus.pack(side="left", padx=2)
-            plus.pack(side="left", padx=2)
-            self._bind_jog(minus, axis, -1)
-            self._bind_jog(plus, axis, 1)
-
-    def _bind_jog(self, button: ttk.Button, axis: str, direction: int) -> None:
-        button.bind("<ButtonPress-1>", lambda _e: self._jog_start(axis, direction))
-        button.bind("<ButtonRelease-1>", lambda _e: self._jog_end())
-
-    def _build_link(self, root: ttk.Frame) -> None:
-        card = self._card(root, "Kết nối S7-1200  (Snap7)")
-        card.grid(row=2, column=1, sticky="nsew", pady=(8, 0))
-        form = ttk.Frame(card, style="Card.TFrame")
-        form.pack(fill="x")
-
-        def field(label: str, var: tk.StringVar, width: int) -> None:
-            ttk.Label(form, text=label, style="Card.TLabel").pack(side="left", padx=(0, 4))
-            ttk.Entry(form, textvariable=var, width=width).pack(side="left", padx=(0, 8))
-
-        field("IP", self.ip_var, 14)
-        field("Rack", self.rack_var, 3)
-        field("Slot", self.slot_var, 3)
-        field("DB", self.db_var, 4)
-
-        buttons = ttk.Frame(card, style="Card.TFrame")
-        buttons.pack(fill="x", pady=(8, 0))
-        ttk.Button(buttons, text="Kết nối", command=self._connect).pack(side="left")
-        ttk.Button(buttons, text="Ngắt", command=self._disconnect).pack(side="left", padx=6)
-        ttk.Button(buttons, text="Sơ đồ DB", command=self._show_map).pack(side="left", padx=6)
-        self.log = tk.Text(
-            card,
-            height=5,
-            bg="#12161b",
-            fg="#c5d0de",
-            insertbackground="#e8eef7",
-            relief="flat",
-            font=("Consolas", 9),
+        top_bar = ttk.Frame(self, padding=(8, 8, 8, 0))
+        top_bar.pack(fill="x")
+        menu_btn = tk.Menubutton(
+            top_bar, text="\u2630", font=("Segoe UI", 14), bg=PANEL, fg=TEXT,
+            activebackground="#e2e8f0", relief="solid", bd=1, padx=8, cursor="hand2",
         )
-        self.log.pack(fill="both", expand=True, pady=(8, 0))
-        self._log("Sẵn sàng. Chưa cắm PLC thì jog vẫn chạy mô phỏng.")
+        menu_btn.pack(side="left")
+        menu = tk.Menu(menu_btn, tearoff=0, bg=PANEL, fg=TEXT, activebackground=ACCENT,
+                       activeforeground=PANEL, font=("Segoe UI", 10))
+        menu.add_command(label="Kết nối phần cứng (PLC + camera)", command=lambda: self._open_sheet("hardware"))
+        menu.add_command(label="Ảnh chụp (lưu và xem)", command=lambda: self._open_sheet("snapshot"))
+        menu_btn.configure(menu=menu)
 
-    def _log(self, text: str) -> None:
-        self.log.insert("end", text + "\n")
-        self.log.see("end")
+        depth_row = ttk.Frame(self, padding=(12, 8, 12, 6))
+        depth_row.pack(fill="x")
+        ttk.Label(depth_row, text="Khoảng cách tâm khung (Z):").pack(side="left")
+        ttk.Label(depth_row, textvariable=self.center_depth, style="Depth.TLabel").pack(side="left", padx=(8, 0))
 
-    def _db(self) -> int:
-        return int(self.db_var.get().strip())
+        plc_bar = ttk.Frame(self, padding=(12, 4, 12, 12))
+        plc_bar.pack(side="bottom", fill="x")
+        ttk.Label(plc_bar, text="PLC S7-1214 — IP:").pack(side="left")
+        ttk.Entry(plc_bar, textvariable=self.plc_ip, width=16).pack(side="left", padx=(6, 10))
+        ttk.Label(plc_bar, text="Rack:").pack(side="left")
+        ttk.Entry(plc_bar, textvariable=self.plc_rack, width=4).pack(side="left", padx=(4, 10))
+        ttk.Label(plc_bar, text="Slot:").pack(side="left")
+        ttk.Entry(plc_bar, textvariable=self.plc_slot, width=4).pack(side="left", padx=(4, 10))
+        ttk.Label(plc_bar, text="DB:").pack(side="left")
+        ttk.Entry(plc_bar, textvariable=self.plc_db, width=5).pack(side="left", padx=(4, 10))
+        ttk.Button(plc_bar, text="Kết nối PLC", command=self._connect_plc).pack(side="left")
+        ttk.Button(plc_bar, text="Ngắt PLC", command=self._disconnect_plc).pack(side="left", padx=6)
+        ttk.Label(plc_bar, textvariable=self.plc_status, style="Muted.TLabel").pack(side="left", padx=8)
 
-    def _step(self) -> float:
-        return abs(float(self.step_var.get().replace(",", ".")))
+        cam_bar = ttk.Frame(self, padding=(12, 6, 12, 6))
+        cam_bar.pack(side="bottom", fill="x")
+        ttk.Button(cam_bar, text="Mở camera", command=self._open_camera).pack(side="left")
+        ttk.Button(cam_bar, text="Dừng camera", command=self._close_camera).pack(side="left", padx=6)
+        ttk.Label(cam_bar, textvariable=self.camera_status, style="Muted.TLabel").pack(side="left", padx=8)
 
-    def _load_calibration(self) -> dict:
-        if not CALIB_PATH.exists():
-            return {"points": []}
+        log_frame = ttk.Frame(self, padding=(12, 4, 12, 0))
+        log_frame.pack(side="bottom", fill="x")
+        ttk.Label(log_frame, text="Terminal", style="Muted.TLabel").pack(anchor="w")
+        log_box = ttk.Frame(log_frame)
+        log_box.pack(fill="x")
+        scroll = ttk.Scrollbar(log_box, orient="vertical")
+        scroll.pack(side="right", fill="y")
+        self.log_text = tk.Text(
+            log_box, height=7, bg=PANEL, fg=TEXT, insertbackground=TEXT,
+            font=("Consolas", 9), relief="solid", bd=1, highlightthickness=0, state="disabled", yscrollcommand=scroll.set,
+        )
+        self.log_text.pack(side="left", fill="x", expand=True)
+        scroll.configure(command=self.log_text.yview)
+
+        images = ttk.Frame(self, padding=(12, 0, 12, 0))
+        images.pack(fill="both", expand=True)
+        blank = ImageTk.PhotoImage(Image.new("RGB", (FRAME_W, FRAME_H), (230, 234, 240)))
+        self.blank_photo = blank
+        box = ttk.LabelFrame(images, text=" Tọa độ hộp ", style="Pose.TLabelframe", padding=(12, 8, 12, 8))
+        box.pack(side="left", padx=(0, 12), anchor="n")
+        ttk.Label(box, text="px", style="Muted.TLabel").grid(row=0, column=1, padx=(0, 12), sticky="e")
+        ttk.Label(box, text="mm", style="Muted.TLabel").grid(row=0, column=2, sticky="e")
+        for row, key in enumerate(BOX_KEYS, start=1):
+            ttk.Label(box, text=BOX_LABELS[key], width=7).grid(row=row, column=0, sticky="w", pady=3)
+            ttk.Label(box, textvariable=self.box_px[key], style="Depth.TLabel").grid(row=row, column=1, padx=(0, 12), sticky="e")
+            ttk.Label(box, textvariable=self.box_mm[key], style="Depth.TLabel").grid(row=row, column=2, sticky="e")
+        color = ttk.Frame(images)
+        color.pack(side="left", padx=(0, 12))
+        title = ttk.Frame(color)
+        title.pack(fill="x")
+        ttk.Label(title, text="Màu (RGB)", style="Muted.TLabel").pack(side="left")
+        ttk.Label(title, textvariable=self.color_res, style="Muted.TLabel").pack(side="right")
+        self.camera_label = tk.Label(color, bg=FRAME_BG, image=blank, bd=0)
+        self.camera_label.pack()
+        depth = ttk.Frame(images)
+        depth.pack(side="left")
+        title = ttk.Frame(depth)
+        title.pack(fill="x")
+        ttk.Label(title, text="Depth (mm)", style="Muted.TLabel").pack(side="left")
+        ttk.Label(title, textvariable=self.depth_res, style="Muted.TLabel").pack(side="right")
+        self.depth_label = tk.Label(depth, bg=FRAME_BG, image=blank, bd=0)
+        self.depth_label.pack()
+
+    def _connect_plc(self) -> None:
         try:
-            data = json.loads(CALIB_PATH.read_text(encoding="utf-8"))
-            if isinstance(data, dict) and isinstance(data.get("points"), list):
-                return data
-        except (OSError, json.JSONDecodeError):
-            pass
-        return {"points": []}
-
-    def _save_calibration_point(self) -> None:
-        if self.last_object_px is None:
-            messagebox.showwarning("Hiệu chuẩn", "Chưa phát hiện vật trong ROI.")
-            return
-        try:
-            x = float(self.calib_x.get().replace(",", "."))
-            y = float(self.calib_y.get().replace(",", "."))
+            rack = int(self.plc_rack.get())
+            slot = int(self.plc_slot.get())
+            int(self.plc_db.get())
         except ValueError:
-            messagebox.showwarning("Hiệu chuẩn", "Nhập tọa độ X/Y bằng số.")
+            self.plc_status.set("Rack, Slot, DB phải là số")
+            self._log("PLC: Rack, Slot, DB phải là số")
             return
-        px, py = self.last_object_px
-        self.calibration["points"].append({"px": px, "py": py, "x": x, "y": y})
-        CALIB_PATH.write_text(
-            json.dumps(self.calibration, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-        self._log(f"Đã lưu hiệu chuẩn #{len(self.calibration['points'])}: pixel({px:.0f},{py:.0f}) -> mm({x:.1f},{y:.1f}).")
-
-    def _pixel_to_world(self, px: float, py: float) -> tuple[float, float] | None:
-        points = self.calibration.get("points", [])
-        if len(points) < 3:
-            return None
-        a = np.array([[p["px"], p["py"], 1.0] for p in points], dtype=float)
-        b = np.array([[p["x"], p["y"]] for p in points], dtype=float)
+        ip = self.plc_ip.get().strip()
+        self._log(f"PLC: đang kết nối {ip} (rack {rack}, slot {slot})...")
         try:
-            coeff, _ = np.linalg.lstsq(a, b, rcond=None)
-        except np.linalg.LinAlgError:
-            return None
-        result = np.array([px, py, 1.0]) @ coeff
-        return float(result[0]), float(result[1])
+            name = self.plc.connect(ip, rack, slot)
+        except RuntimeError as exc:
+            self.plc_status.set(str(exc))
+            self._log(f"PLC lỗi: {exc}")
+            return
+        self.plc_status.set(f"Đã kết nối: {name}")
+        self._log(f"PLC đã kết nối: {name}")
+        self._plc_state = None
+        self._poll_plc()
+
+    def _disconnect_plc(self) -> None:
+        if self._plc_job is not None:
+            self.after_cancel(self._plc_job)
+            self._plc_job = None
+        self.plc.disconnect()
+        self.plc_status.set("PLC đã ngắt")
+        self._log("PLC đã ngắt")
+
+    def _poll_plc(self) -> None:
+        self._plc_job = None
+        if not self.plc.connected:
+            self.plc_status.set("Mất kết nối PLC")
+            self._log("PLC: mất kết nối")
+            return
+        try:
+            pose = self.plc.read_actual(int(self.plc_db.get()))
+        except (RuntimeError, ValueError) as exc:
+            self.plc_status.set(str(exc))
+            self._log(f"PLC lỗi đọc: {exc}")
+            return
+
+        if pose.fault:
+            state = "LỖI"
+        elif pose.busy:
+            state = "đang chạy"
+        elif pose.ready:
+            state = "sẵn sàng"
+        else:
+            state = "chờ"
+        if state != self._plc_state:
+            self._log(f"PLC trạng thái: {state}")
+            self._plc_state = state
+        self.plc_status.set(f"Trạng thái: {state}")
+        self._plc_job = self.after(PLC_POLL_MS, self._poll_plc)
+
+    def _update_box_panel(self, boxes) -> None:
+        """Hiển thị hộp lớn nhất. Z lấy từ depth tại tâm hộp; không có depth thì chỉ hiện px."""
+        if not boxes:
+            for key in BOX_KEYS:
+                self.box_px[key].set("-")
+                self.box_mm[key].set("-")
+            return
+        b = boxes[0]
+        pts = b.corners.astype(float)
+        side_px = sorted((float(np.hypot(*(pts[i + 1] - pts[i]))) for i in range(2)), reverse=True)
+        self.box_px["X"].set(f"{b.cx:.0f}")
+        self.box_px["Y"].set(f"{b.cy:.0f}")
+        self.box_px["Z"].set("-")
+        self.box_px["W"].set(f"{side_px[0]:.0f}")
+        self.box_px["H"].set(f"{side_px[1]:.0f}")
+        self.box_px["angle"].set("-")
+        self.box_mm["angle"].set(f"{b.angle:+.1f}°")
+        z = depth_at(self.last_depth, int(b.cx), int(b.cy)) if self.last_depth is not None else None
+        if z is None:
+            for key in ("X", "Y", "Z", "W", "H"):
+                self.box_mm[key].set("-")
+            return
+        x, y = pixel_to_mm(b.cx, b.cy, z, FRAME_W, FRAME_H)
+        w, h = side_lengths_mm(b.corners, z, FRAME_W, FRAME_H)
+        self.box_mm["X"].set(f"{x:.1f}")
+        self.box_mm["Y"].set(f"{y:.1f}")
+        self.box_mm["Z"].set(f"{z:.0f}")
+        self.box_mm["W"].set(f"{w:.1f}")
+        self.box_mm["H"].set(f"{h:.1f}")
 
     def _open_camera(self) -> None:
         if self.camera_opened:
@@ -412,11 +287,12 @@ class TeachPendant(tk.Tk):
             backend = self.camera.open()
         except Exception as exc:
             self.camera_status.set("Không mở được camera")
+            self._log(f"Camera lỗi: {exc}")
             messagebox.showerror("Camera Astra", str(exc))
             return
         self.camera_opened = True
         self.camera_status.set(f"Đang chạy — {backend}")
-        self._log(f"Đã mở camera: {backend}.")
+        self._log(f"Camera đã mở ({backend})")
         self._update_camera()
 
     def _close_camera(self) -> None:
@@ -425,23 +301,15 @@ class TeachPendant(tk.Tk):
         self.camera_opened = False
         self.camera.close()
         self.camera_status.set("Camera đã dừng")
-        self.camera_label.configure(image="")
-
-    def _clear_roi(self) -> None:
-        self.roi_start = None
-        self.roi_end = None
-        self.last_object_px = None
-        self._log("Đã xóa ROI.")
-
-    def _roi_press(self, event: tk.Event) -> None:
-        self.roi_start = (event.x, event.y)
-        self.roi_end = (event.x, event.y)
-
-    def _roi_drag(self, event: tk.Event) -> None:
-        self.roi_end = (event.x, event.y)
-
-    def _roi_release(self, event: tk.Event) -> None:
-        self.roi_end = (event.x, event.y)
+        self.last_color = None
+        self.last_depth = None
+        self._log("Camera đã dừng")
+        self.camera_label.configure(image=self.blank_photo)
+        self.depth_label.configure(image=self.blank_photo)
+        self.center_depth.set("-")
+        self.color_res.set("-")
+        self._update_box_panel([])
+        self.depth_res.set("-")
 
     def _update_camera(self) -> None:
         if not self.camera_opened:
@@ -451,372 +319,214 @@ class TeachPendant(tk.Tk):
         except Exception as exc:
             self.camera_opened = False
             self.camera_status.set("Camera bị ngắt")
-            self._log(str(exc))
+            self._log(f"Camera bị ngắt: {exc}")
+            messagebox.showerror("Camera Astra", str(exc))
             return
 
-        frame = cv2.resize(frame, (640, 480))
-        hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
-        hue = self.hsv_h.get()
-        lower = np.array([max(0, hue - 12), self.hsv_s.get(), self.hsv_v.get()], dtype=np.uint8)
-        upper = np.array([min(179, hue + 12), 255, 255], dtype=np.uint8)
-        mask = cv2.inRange(hsv, lower, upper)
+        self.color_res.set(f"{frame.shape[1]}×{frame.shape[0]}")
+        frame = cv2.resize(frame, (FRAME_W, FRAME_H))
+        self.last_color = frame.copy()
+        boxes = detect_boxes(frame)
+        for box in boxes:
+            cv2.drawContours(frame, [box.corners], 0, (0, 200, 0), 2)
+            cv2.putText(frame, f"{box.angle:+.0f} deg", (int(box.cx) - 30, int(box.cy)),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 200, 0), 1)
+        if len(boxes) != self._box_count:
+            self._box_count = len(boxes)
+            if boxes:
+                b = boxes[0]
+                self._log(f"Phát hiện {len(boxes)} hộp, hộp lớn nhất: tâm ({b.cx:.0f}, {b.cy:.0f}) px, "
+                          f"{b.w:.0f}x{b.h:.0f} px, góc {b.angle:+.1f}°")
+            else:
+                self._log("Không thấy hộp")
+        cv2.drawMarker(frame, (FRAME_W // 2, FRAME_H // 2), (0, 255, 255), cv2.MARKER_CROSS, 20, 2)
+        cv2.drawMarker(frame, (FRAME_W // 2, FRAME_H // 2), (0, 255, 255), cv2.MARKER_CROSS, 20, 2)
 
-        x0, y0, x1, y1 = 0, 0, 640, 480
-        if self.roi_start and self.roi_end:
-            x0 = max(0, min(self.roi_start[0], self.roi_end[0]))
-            y0 = max(0, min(self.roi_start[1], self.roi_end[1]))
-            x1 = min(640, max(self.roi_start[0], self.roi_end[0]))
-            y1 = min(480, max(self.roi_start[1], self.roi_end[1]))
-            cv2.rectangle(frame, (x0, y0), (x1, y1), (70, 180, 255), 2)
-            roi_mask = np.zeros_like(mask)
-            roi_mask[y0:y1, x0:x1] = mask[y0:y1, x0:x1]
-            mask = roi_mask
-
-        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        if contours:
-            contour = max(contours, key=cv2.contourArea)
-            area = cv2.contourArea(contour)
-            if area >= 150:
-                px, py, pw, ph = cv2.boundingRect(contour)
-                center_x = px + pw / 2
-                center_y = py + ph / 2
-                self.last_object_px = (center_x, center_y)
-                cv2.rectangle(frame, (px, py), (px + pw, py + ph), (0, 255, 0), 2)
-                cv2.circle(frame, (int(center_x), int(center_y)), 5, (0, 0, 255), -1)
-
-                world = self._pixel_to_world(center_x, center_y)
-                if world:
-                    self.world_x.set(f"{world[0]:.1f}")
-                    self.world_y.set(f"{world[1]:.1f}")
-                else:
-                    self.world_x.set("-")
-                    self.world_y.set("-")
-
-                if depth is not None:
-                    cy = min(depth.shape[0] - 1, max(0, int(center_y * depth.shape[0] / 480)))
-                    cx = min(depth.shape[1] - 1, max(0, int(center_x * depth.shape[1] / 640)))
-                    patch = depth[max(0, cy - 5):cy + 6, max(0, cx - 5):cx + 6]
-                    valid = patch[(patch > 100) & (patch < 3000)]
-                    if valid.size:
-                        z_mm = float(np.median(valid))
-                        self.world_z.set(f"{z_mm:.0f} mm")
-                    else:
-                        self.world_z.set("-")
-                else:
-                    self.world_z.set("-")
-
-        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        image = ImageTk.PhotoImage(Image.fromarray(rgb))
-        self.camera_photo = image
-        self.camera_label.configure(image=image)
-        self.after(100, self._update_camera)
-
-    def _send_vision_position(self) -> None:
-        if self.last_object_px is None:
-            messagebox.showwarning("Camera", "Chưa phát hiện vật trong ROI.")
-            return
-        world = self._pixel_to_world(*self.last_object_px)
-        if world is None:
-            messagebox.showwarning(
-                "Hiệu chuẩn",
-                "Cần ít nhất 3 điểm hiệu chuẩn trước khi gửi vị trí.",
-            )
-            return
-        try:
-            z = float(self.send_z.get().replace(",", "."))
-        except ValueError:
-            messagebox.showwarning("Camera", "Tọa độ Z gửi tới phải là số.")
-            return
-        self.command["X"] = world[0]
-        self.command["Y"] = world[1]
-        self.command["Z"] = z
-        self.command["C"] = 0.0
-        self._show_pose()
-        self._log(f"Gửi từ camera tới PLC: X={world[0]:.1f}, Y={world[1]:.1f}, Z={z:.1f}.")
-        if self._connected:
-            self._pulse(move=True)
+        if depth is not None:
+            self.depth_res.set(f"{depth.shape[1]}×{depth.shape[0]}")
+            depth = cv2.resize(depth, (FRAME_W, FRAME_H), interpolation=cv2.INTER_NEAREST)
+            self.last_depth = depth
+            center_mm = depth_at(depth, FRAME_W // 2, FRAME_H // 2)
+            self.center_depth.set(f"{center_mm:.0f} mm" if center_mm is not None else "không có depth")
+            depth_view = _colorize_depth(depth)
+            cv2.drawMarker(depth_view, (FRAME_W // 2, FRAME_H // 2), (255, 255, 255), cv2.MARKER_CROSS, 20, 2)
         else:
-            self.actual.values = {axis: self.command[axis] for axis in AXES}
-            self._show_pose()
+            self.depth_res.set("-")
+            self.last_depth = None
+            self.center_depth.set("không có depth")
+            depth_view = np.zeros((FRAME_H, FRAME_W, 3), dtype=np.uint8)
+            cv2.putText(depth_view, "không có depth", (FRAME_W // 2 - 110, FRAME_H // 2),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.8, (200, 200, 200), 2)
 
-    def _show_pose(self) -> None:
-        for axis in AXES:
-            actual_var, cmd_var = self._pose_labels[axis]
-            actual_var.set(f"{self.actual.values[axis]:8.2f}")
-            cmd_var.set(f"{self.command[axis]:8.2f}")
-        if self._connected:
-            flags = []
-            flags.append("sẵn sàng" if self.actual.ready else "chưa sẵn sàng")
-            if self.actual.busy:
-                flags.append("đang chạy")
-            if self.actual.fault:
-                flags.append("LỖI")
-            flags.append("cho phép cách tay" if self.actual.manual_ok else "PLC chưa bật bit cách tay")
-            self.plc_flags.set("PLC: " + " · ".join(flags))
-        else:
-            self.plc_flags.set("PLC: mô phỏng — tọa độ thực bám theo lệnh trên máy này")
-
-    def _connect(self) -> None:
-        try:
-            rack = int(self.rack_var.get())
-            slot = int(self.slot_var.get())
-            db = self._db()
-            name = self.plc.connect(self.ip_var.get().strip(), rack, slot)
-            pose = self.plc.read_actual(db)
-        except Exception as exc:
-            self.plc.disconnect()
-            self._connected = False
-            self.status_var.set("Kết nối thất bại")
-            self._log(str(exc))
-            messagebox.showerror("Snap7", str(exc))
-            return
-        self._connected = True
-        self.actual = pose
-        self.command = dict(pose.values)
-        self.status_var.set(f"Đã nối {self.ip_var.get().strip()}  ·  {name}")
-        self._log(f"Kết nối {name}. Đọc DB{db} xong.")
-        if not pose.manual_ok:
-            self._log("Bit cách tay (DB status .3) đang tắt. PLC nên bỏ qua jog khi bit này = 0.")
-        self._show_pose()
-
-    def _disconnect(self) -> None:
-        self._jog_end()
-        self.plc.disconnect()
-        self._connected = False
-        self.status_var.set("Đã ngắt — đang mô phỏng")
-        self._log("Đã ngắt PLC.")
-        self._show_pose()
-
-    def _poll(self) -> None:
-        if self._connected:
-            try:
-                self.actual = self.plc.read_actual(self._db())
-                self.status_var.set(f"Đã nối {self.plc.ip}  ·  {self.plc.cpu_name}")
-            except Exception as exc:
-                self._connected = False
-                self.plc.disconnect()
-                self.status_var.set("Mất kết nối PLC")
-                self._log(str(exc))
-            self._show_pose()
-        self.after(POLL_MS, self._poll)
-
-    def _write(self, **flags: bool) -> None:
-        payload = pack_command(
-            self.command,
-            AXIS_INDEX[self._jog_axis] if self._jog_axis else 0,
-            self._jog_dir,
-            self._step() if self._jog_axis else 0.0,
-            **flags,
-        )
-        self.plc.write_command(self._db(), payload)
-
-    def _pulse(self, **flags: bool) -> None:
-        if not self._connected:
-            return
-        try:
-            self._write(**flags)
-        except Exception as exc:
-            self._log(str(exc))
-            return
-        if self._pulse_job:
-            self.after_cancel(self._pulse_job)
-        self._pulse_job = self.after(180, self._clear_pulse)
-
-    def _clear_pulse(self) -> None:
-        self._pulse_job = None
-        if not self._connected:
-            return
-        try:
-            self._write()
-        except Exception as exc:
-            self._log(str(exc))
-
-    def _jog_start(self, axis: str, direction: int) -> None:
-        try:
-            step = self._step()
-        except ValueError:
-            self._log("Bước jog không phải số.")
-            return
-        if step == 0:
-            return
-        self._jog_axis = axis
-        self._jog_dir = direction
-        self._jog_tick()
-
-    def _jog_end(self) -> None:
-        self._jog_axis = None
-        self._jog_dir = 0
-        if self._jog_job:
-            self.after_cancel(self._jog_job)
-            self._jog_job = None
-        if self._connected:
-            try:
-                self._write()
-            except Exception as exc:
-                self._log(str(exc))
-
-    def _jog_tick(self) -> None:
-        if not self._jog_axis:
-            return
-        step = self._step() * self._jog_dir
-        self.command[self._jog_axis] = self.command[self._jog_axis] + step
-        if self._connected:
-            try:
-                self._write(jog=True)
-            except Exception as exc:
-                self._log(str(exc))
-                self._jog_axis = None
-                return
-        else:
-            self.actual.values[self._jog_axis] = self.command[self._jog_axis]
-            self._show_pose()
-        self._jog_job = self.after(JOG_TICK_MS, self._jog_tick)
-
-    def _stop(self) -> None:
-        self._jog_end()
-        self._log("Dừng.")
-        self._pulse(stop=True)
-
-    def _home(self) -> None:
-        self._jog_end()
-        for axis in AXES:
-            self.command[axis] = 0.0
-        if not self._connected:
-            self.actual = ActualPose.zeros()
-            self._show_pose()
-        self._log("Lệnh về gốc.")
-        self._pulse(home=True)
-
-    def _teach(self) -> None:
-        name = self.point_name.get().strip()
-        if not name:
-            messagebox.showwarning("Điểm học", "Nhập tên điểm.")
-            return
-        pose = {"name": name, **{axis: self.command[axis] for axis in AXES}}
-        for item in self.points:
-            if item["name"] == name:
-                item.update(pose)
-                break
-        else:
-            self.points.append(pose)
-        _save_points(self.points)
-        self._refresh_point_list()
-        self._log(f"Đã học {name}.")
-        self._suggest_next_name()
-
-    def _suggest_next_name(self) -> None:
-        n = 1
-        names = {item["name"] for item in self.points}
-        while f"P{n}" in names:
-            n += 1
-        self.point_name.set(f"P{n}")
-
-    def _selected_point(self) -> dict | None:
-        selected = self.tree.selection()
-        if not selected:
-            return None
-        name = self.tree.item(selected[0], "values")[0]
-        for item in self.points:
-            if item["name"] == name:
-                return item
-        return None
-
-    def _on_point_select(self, _event) -> None:
-        item = self._selected_point()
-        if item:
-            self.point_name.set(item["name"])
-
-    def _delete_point(self) -> None:
-        item = self._selected_point()
-        if not item:
-            return
-        self.points = [p for p in self.points if p["name"] != item["name"]]
-        _save_points(self.points)
-        self._refresh_point_list()
-        self._log(f"Đã xóa {item['name']}.")
-
-    def _move_to_point(self) -> None:
-        item = self._selected_point()
-        if not item:
-            messagebox.showwarning("Điểm học", "Chọn một điểm trong danh sách.")
-            return
-        for axis in AXES:
-            self.command[axis] = float(item[axis])
-        self._show_pose()
-        self._log(f"Chạy tới {item['name']}.")
-        if self._connected:
-            self._pulse(move=True)
-        else:
-            self.actual.values = {axis: self.command[axis] for axis in AXES}
-            self._show_pose()
-
-    def _refresh_point_list(self) -> None:
-        self.tree.delete(*self.tree.get_children())
-        for item in self.points:
-            self.tree.insert(
-                "",
-                "end",
-                values=(
-                    item["name"],
-                    f"{item['X']:.2f}",
-                    f"{item['Y']:.2f}",
-                    f"{item['Z']:.2f}",
-                    f"{item['C']:.2f}",
-                ),
-            )
-
-    def _show_map(self) -> None:
-        win = tk.Toplevel(self)
-        win.title("Sơ đồ DB Snap7")
-        win.geometry("640x520")
-        win.configure(bg="#1b1f24")
-        text = tk.Text(win, bg="#12161b", fg="#e8eef7", font=("Consolas", 10), relief="flat")
-        text.pack(fill="both", expand=True, padx=10, pady=10)
-        text.insert("end", DB_STRUCT_NOTE)
-        text.configure(state="disabled")
-
-    def _typing(self) -> bool:
-        return isinstance(self.focus_get(), (tk.Entry, ttk.Entry, tk.Text))
-
-    def _key_press(self, event: tk.Event) -> None:
-        if self._typing() or self._jog_axis:
-            return
-        key = event.keysym.lower()
-        mapping = {
-            "left": ("X", -1),
-            "right": ("X", 1),
-            "up": ("Y", 1),
-            "down": ("Y", -1),
-            "prior": ("Z", 1),
-            "next": ("Z", -1),
-            "q": ("C", -1),
-            "e": ("C", 1),
-        }
-        if self.mode_var.get() == "joint":
-            mapping = {
-                "left": ("J1", -1),
-                "right": ("J1", 1),
-                "up": ("J2", 1),
-                "down": ("J2", -1),
-                "prior": ("J3", 1),
-                "next": ("J3", -1),
-                "q": ("J4", -1),
-                "e": ("J4", 1),
-            }
-        if key in mapping:
-            axis, direction = mapping[key]
-            self._jog_start(axis, direction)
-
-    def _key_release(self, event: tk.Event) -> None:
-        if event.keysym.lower() in {"left", "right", "up", "down", "prior", "next", "q", "e"}:
-            self._jog_end()
+        self._update_box_panel(boxes)
+        self.camera_photo = ImageTk.PhotoImage(Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)))
+        self.camera_label.configure(image=self.camera_photo)
+        self.depth_photo = ImageTk.PhotoImage(Image.fromarray(cv2.cvtColor(depth_view, cv2.COLOR_BGR2RGB)))
+        self.depth_label.configure(image=self.depth_photo)
+        self.after(POLL_MS, self._update_camera)
 
     def _on_close(self) -> None:
-        self._jog_end()
-        self.plc.disconnect()
-        if self.camera_opened:
-            self.camera.close()
+        self._close_camera()
+        self._disconnect_plc()
         self.destroy()
+
+
+class _Sheet(tk.Toplevel):
+    def __init__(self, app: TeachPendant, title: str, size: str) -> None:
+        super().__init__(app)
+        self.app = app
+        self.title(title)
+        self.geometry(size)
+        self.configure(bg=BG)
+        self.transient(app)
+
+
+class HardwareSheet(_Sheet):
+    def __init__(self, app: TeachPendant) -> None:
+        super().__init__(app, "Kết nối phần cứng", "480x560")
+        body = ttk.Frame(self, padding=16)
+        body.pack(fill="both", expand=True)
+
+        plc_box = ttk.LabelFrame(body, text="PLC S7-1214", padding=12, style="Pose.TLabelframe")
+        plc_box.pack(fill="x")
+        form = ttk.Frame(plc_box)
+        form.pack(fill="x")
+        fields = [("IP:", app.plc_ip), ("Rack:", app.plc_rack), ("Slot:", app.plc_slot), ("DB:", app.plc_db)]
+        for row, (label, var) in enumerate(fields):
+            ttk.Label(form, text=label).grid(row=row, column=0, sticky="w", pady=3)
+            ttk.Entry(form, textvariable=var, width=16).grid(row=row, column=1, sticky="w", padx=(8, 0), pady=3)
+        plc_buttons = ttk.Frame(plc_box, padding=(0, 8, 0, 8))
+        plc_buttons.pack(fill="x")
+        ttk.Button(plc_buttons, text="Kết nối", command=app._connect_plc).pack(side="left")
+        ttk.Button(plc_buttons, text="Ngắt", command=app._disconnect_plc).pack(side="left", padx=6)
+        ttk.Button(plc_buttons, text="Kiểm tra (đọc 1 lần)", command=self._test_plc).pack(side="left")
+        ttk.Label(plc_box, textvariable=app.plc_status, style="Muted.TLabel").pack(anchor="w")
+        self.plc_result = tk.StringVar(value="Chưa kiểm tra")
+        ttk.Label(plc_box, textvariable=self.plc_result, wraplength=420, justify="left").pack(anchor="w", pady=(6, 0))
+
+        cam_box = ttk.LabelFrame(body, text="Camera Astra Pro", padding=12, style="Pose.TLabelframe")
+        cam_box.pack(fill="x", pady=(14, 0))
+        cam_buttons = ttk.Frame(cam_box, padding=(0, 0, 0, 8))
+        cam_buttons.pack(fill="x")
+        ttk.Button(cam_buttons, text="Mở camera", command=app._open_camera).pack(side="left")
+        ttk.Button(cam_buttons, text="Dừng camera", command=app._close_camera).pack(side="left", padx=6)
+        ttk.Button(cam_buttons, text="Kiểm tra", command=self._test_camera).pack(side="left")
+        ttk.Label(cam_box, textvariable=app.camera_status, style="Muted.TLabel").pack(anchor="w")
+        self.cam_result = tk.StringVar(value="Chưa kiểm tra")
+        ttk.Label(cam_box, textvariable=self.cam_result, wraplength=420, justify="left").pack(anchor="w", pady=(6, 0))
+
+    def _test_plc(self) -> None:
+        app = self.app
+        if not app.plc.connected:
+            self.plc_result.set("Chưa kết nối PLC")
+            app._log("PLC kiểm tra: chưa kết nối")
+            return
+        try:
+            pose = app.plc.read_actual(int(app.plc_db.get()))
+        except (RuntimeError, ValueError) as exc:
+            self.plc_result.set(f"Lỗi: {exc}")
+            app._log(f"PLC kiểm tra lỗi: {exc}")
+            return
+        v = pose.values
+        text = f"X {v['X']:.1f}  Y {v['Y']:.1f}  Z {v['Z']:.1f}  C {v['C']:.1f}"
+        self.plc_result.set(f"Đọc được: {text}")
+        app._log(f"PLC kiểm tra OK: {text}")
+
+    def _test_camera(self) -> None:
+        app = self.app
+        if not app.camera_opened or app.last_color is None:
+            self.cam_result.set("Camera chưa mở hoặc chưa có khung hình")
+            app._log("Camera kiểm tra: chưa có khung hình")
+            return
+        color_h, color_w = app.last_color.shape[:2]
+        depth = app.last_depth
+        if depth is None:
+            text = f"Màu {color_w}x{color_h} — không có depth"
+        else:
+            valid = np.count_nonzero(depth) / depth.size * 100
+            center = depth_at(depth, FRAME_W // 2, FRAME_H // 2)
+            center_text = f"{center:.0f} mm" if center is not None else "không có"
+            text = f"Màu {color_w}x{color_h} — depth hợp lệ {valid:.1f}% — tâm {center_text}"
+        self.cam_result.set(text)
+        app._log(f"Camera kiểm tra: {text}")
+
+
+class SnapshotSheet(_Sheet):
+    def __init__(self, app: TeachPendant) -> None:
+        super().__init__(app, "Ảnh chụp", "780x600")
+        top = ttk.Frame(self, padding=(12, 12, 12, 6))
+        top.pack(fill="x")
+        ttk.Button(top, text="Chụp và lưu", command=self._capture).pack(side="left")
+        ttk.Label(top, text=str(SNAPSHOT_DIR), style="Muted.TLabel").pack(side="left", padx=10)
+        self.status = tk.StringVar(value="")
+        ttk.Label(self, textvariable=self.status, style="Muted.TLabel").pack(anchor="w", padx=12)
+
+        body = ttk.Frame(self, padding=(12, 6, 12, 12))
+        body.pack(fill="both", expand=True)
+        self.listbox = tk.Listbox(
+            body, width=24, bg=PANEL, fg=TEXT, selectbackground=ACCENT, selectforeground=PANEL,
+            relief="solid", bd=1, highlightthickness=0, font=("Consolas", 9), exportselection=False,
+        )
+        self.listbox.pack(side="left", fill="y")
+        self.listbox.bind("<<ListboxSelect>>", self._show)
+
+        right = ttk.Frame(body, padding=(12, 0, 0, 0))
+        right.pack(side="left", fill="both", expand=True)
+        ttk.Label(right, text="Màu (RGB)", style="Muted.TLabel").pack(anchor="w")
+        self.color_label = tk.Label(right, bg=FRAME_BG, bd=0)
+        self.color_label.pack(anchor="w")
+        ttk.Label(right, text="Depth (mm)", style="Muted.TLabel").pack(anchor="w", pady=(8, 0))
+        self.depth_label = tk.Label(right, bg=FRAME_BG, bd=0)
+        self.depth_label.pack(anchor="w")
+        self.blank = ImageTk.PhotoImage(Image.new("RGB", (THUMB_W, THUMB_H), (230, 234, 240)))
+        self.color_label.configure(image=self.blank)
+        self.depth_label.configure(image=self.blank)
+        self._refresh()
+
+    def _capture(self) -> None:
+        app = self.app
+        if app.last_color is None:
+            self.status.set("Camera chưa mở — không có ảnh để chụp")
+            return
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        SNAPSHOT_DIR.mkdir(parents=True, exist_ok=True)
+        cv2.imwrite(str(SNAPSHOT_DIR / f"{stamp}_color.png"), app.last_color)
+        if app.last_depth is not None:
+            cv2.imwrite(str(SNAPSHOT_DIR / f"{stamp}_depth.png"), _colorize_depth(app.last_depth))
+            np.save(SNAPSHOT_DIR / f"{stamp}_depth_mm.npy", app.last_depth)
+        self.status.set(f"Đã lưu: {stamp}")
+        app._log(f"Đã lưu ảnh chụp {stamp} vào {SNAPSHOT_DIR}")
+        self._refresh(select=stamp)
+
+    def _refresh(self, select: str | None = None) -> None:
+        names = []
+        if SNAPSHOT_DIR.exists():
+            names = sorted((p.name.removesuffix("_color.png") for p in SNAPSHOT_DIR.glob("*_color.png")), reverse=True)
+        self.listbox.delete(0, "end")
+        for name in names:
+            self.listbox.insert("end", name)
+        if select in names:
+            index = names.index(select)
+            self.listbox.selection_set(index)
+            self.listbox.see(index)
+            self._show()
+
+    def _show(self, _event=None) -> None:
+        selection = self.listbox.curselection()
+        if not selection:
+            return
+        stamp = self.listbox.get(selection[0])
+        self.color_photo = self._thumb(SNAPSHOT_DIR / f"{stamp}_color.png")
+        self.color_label.configure(image=self.color_photo)
+        depth_path = SNAPSHOT_DIR / f"{stamp}_depth.png"
+        self.depth_photo = self._thumb(depth_path) if depth_path.exists() else None
+        self.depth_label.configure(image=self.depth_photo or self.blank)
+
+    @staticmethod
+    def _thumb(path: Path) -> ImageTk.PhotoImage:
+        img = Image.open(path).convert("RGB")
+        img.thumbnail((THUMB_W, THUMB_H))
+        return ImageTk.PhotoImage(img)
 
 
 def main() -> None:

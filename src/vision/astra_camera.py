@@ -3,6 +3,20 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
+# Thông số Astra Pro: đo 0.6–8 m, RGB 1280x720 @30fps, depth 640x480 @30fps.
+DEPTH_MIN_MM = 600
+DEPTH_MAX_MM = 8000
+RGB_WIDTH = 1280
+RGB_HEIGHT = 720
+
+
+def _open_rgb(cv2):
+    camera = cv2.VideoCapture(0, cv2.CAP_DSHOW)
+    if camera.isOpened():
+        camera.set(cv2.CAP_PROP_FRAME_WIDTH, RGB_WIDTH)
+        camera.set(cv2.CAP_PROP_FRAME_HEIGHT, RGB_HEIGHT)
+    return camera
+
 
 class AstraCamera:
     """Astra RGB/depth reader; RGB fallback uses an available OpenCV camera."""
@@ -10,7 +24,6 @@ class AstraCamera:
     def __init__(self) -> None:
         self._openni = None
         self._device = None
-        self._color = None
         self._depth = None
         self._opencv = None
 
@@ -19,7 +32,10 @@ class AstraCamera:
         import numpy as np
 
         try:
-            import openni2
+            try:
+                from openni import openni2
+            except ImportError:
+                import openni2
             sdk_paths = [
                 os.environ.get("OPENNI2_REDIST"),
                 r"C:\Program Files\OpenNI2\Redist",
@@ -34,22 +50,23 @@ class AstraCamera:
                 openni2.initialize()
 
             device = openni2.Device.open_any()
-            color = device.create_color_stream()
-            color.start()
-            depth = None
-            try:
-                depth = device.create_depth_stream()
-                depth.start()
-            except Exception:
-                depth = None
+            depth = device.create_depth_stream()
+            depth.start()
+
+            # OpenNI color stream does not deliver frames on Astra Pro here,
+            # so color comes from the UVC camera via OpenCV (DSHOW avoids a crash with OpenNI).
+            camera = _open_rgb(cv2)
+            if not camera.isOpened():
+                camera.release()
+                raise RuntimeError("Khong mo duoc camera mau cua Astra.")
 
             self._openni = openni2
             self._device = device
-            self._color = color
             self._depth = depth
+            self._opencv = camera
             return "Astra/OpenNI2"
         except Exception as openni_error:
-            camera = cv2.VideoCapture(0)
+            camera = _open_rgb(cv2)
             if camera.isOpened():
                 self._opencv = camera
                 return "OpenCV fallback"
@@ -63,35 +80,23 @@ class AstraCamera:
         import cv2
         import numpy as np
 
-        if self._color is not None:
-            frame = self._color.read_frame()
-            rgb = np.frombuffer(frame.get_buffer_as_uint8(), dtype=np.uint8)
-            rgb = rgb.reshape((frame.height, frame.width, 3))
-            bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
-
-            depth_mm = None
-            if self._depth is not None:
-                depth_frame = self._depth.read_frame()
-                depth_mm = np.frombuffer(
-                    depth_frame.get_buffer_as_uint16(), dtype=np.uint16
-                ).reshape((depth_frame.height, depth_frame.width))
-                depth_mm = cv2.resize(depth_mm, (bgr.shape[1], bgr.shape[0]))
-            return bgr, depth_mm
-
         opened, bgr = self._opencv.read()
         if not opened:
             raise RuntimeError("Camera ngat khi dang chay.")
-        return bgr, None
+
+        depth_mm = None
+        if self._depth is not None:
+            depth_frame = self._depth.read_frame()
+            depth_mm = np.array(
+                depth_frame.get_buffer_as_uint16(), dtype=np.uint16
+            ).reshape((depth_frame.height, depth_frame.width))
+            depth_mm = cv2.resize(depth_mm, (bgr.shape[1], bgr.shape[0]))
+        return bgr, depth_mm
 
     def close(self) -> None:
         if self._depth is not None:
             try:
                 self._depth.stop()
-            except Exception:
-                pass
-        if self._color is not None:
-            try:
-                self._color.stop()
             except Exception:
                 pass
         if self._opencv is not None:
@@ -101,3 +106,23 @@ class AstraCamera:
                 self._openni.unload()
             except Exception:
                 pass
+
+
+def depth_at(depth, x: int, y: int, half: int = 5, min_mm: int = DEPTH_MIN_MM, max_mm: int = DEPTH_MAX_MM):
+    """Median depth (mm) of a (2*half+1)^2 patch around pixel (x, y); None if no valid pixel.
+
+    Zero pixels (no depth) and values outside [min_mm, max_mm] are ignored; the median
+    suppresses speckle noise and edge pixels.
+    """
+    if depth is None:
+        return None
+    import numpy as np
+
+    h, w = depth.shape[:2]
+    x = min(w - 1, max(0, int(x)))
+    y = min(h - 1, max(0, int(y)))
+    patch = depth[max(0, y - half):y + half + 1, max(0, x - half):x + half + 1]
+    valid = patch[(patch > min_mm) & (patch < max_mm)]
+    if valid.size == 0:
+        return None
+    return float(np.median(valid))
