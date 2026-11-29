@@ -46,6 +46,25 @@ Với camera Astra Pro cần thêm:
 
 Với PLC: cho phép truy cập PUT/GET trong TIA Portal và tắt "Optimized block access" cho DB dùng để trao đổi dữ liệu.
 
+### Thông tin camera
+
+Camera sử dụng: **Orbbec Astra Pro** (RGB + Depth).
+
+| Thông số | Giá trị |
+|---|---|
+| Ảnh màu (RGB) | 1280x720 @30 fps, qua UVC/OpenCV (`cv2.CAP_DSHOW`) |
+| Ảnh độ sâu (Depth) | 640x480 @30 fps, qua OpenNI2 |
+| Tầm đo depth | 0.6 – 8 m (600 – 8000 mm) |
+| FOV dọc (VFOV) | 49.5° |
+| Khung xử lý | cắt tỉ lệ 4:3 rồi resize về 480x360 (pixel vuông) |
+| Đơn vị depth | mm (hỗ trợ định dạng DEPTH_1_MM và DEPTH_100_UM) |
+
+Lưu ý:
+- Luồng màu của Astra Pro không cho khung hình qua OpenNI, nên ảnh màu lấy từ camera UVC bằng OpenCV, còn depth lấy từ OpenNI2.
+- Nếu không mở được OpenNI2, chương trình tự chuyển sang chế độ OpenCV chỉ có ảnh màu (không có depth, khi đó Z dùng giá trị ước lượng).
+- Vật nằm gần hơn 0.6 m hoặc xa hơn 8 m, hoặc bề mặt phản xạ/đen hấp thụ hồng ngoại, sẽ không có giá trị depth (hiển thị màu đen).
+- Tọa độ hộp là tọa độ **hệ camera** (gốc ở tâm khung, X sang phải, Y xuống dưới), chưa phải hệ robot.
+
 ## 3. Cách chạy dự án
 
 ```powershell
