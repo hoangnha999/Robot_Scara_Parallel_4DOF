@@ -6,6 +6,8 @@ from pathlib import Path
 # Thông số Astra Pro: đo 0.6–8 m, RGB 1280x720 @30fps, depth 640x480 @30fps.
 DEPTH_MIN_MM = 600
 DEPTH_MAX_MM = 8000
+DEPTH_WIDTH = 640
+DEPTH_HEIGHT = 480
 RGB_WIDTH = 1280
 RGB_HEIGHT = 720
 
@@ -16,6 +18,21 @@ def _open_rgb(cv2):
         camera.set(cv2.CAP_PROP_FRAME_WIDTH, RGB_WIDTH)
         camera.set(cv2.CAP_PROP_FRAME_HEIGHT, RGB_HEIGHT)
     return camera
+
+
+def _depth_frame_to_mm(depth_frame, openni2):
+    """Convert supported OpenNI depth pixel formats to millimeters."""
+    import numpy as np
+
+    raw = np.array(depth_frame.get_buffer_as_uint16(), dtype=np.uint16).reshape(
+        (depth_frame.height, depth_frame.width)
+    )
+    pixel_format = depth_frame.videoMode.pixelFormat
+    if pixel_format == openni2.PIXEL_FORMAT_DEPTH_1_MM:
+        return raw
+    if pixel_format == openni2.PIXEL_FORMAT_DEPTH_100_UM:
+        return raw.astype(np.float32) / 10
+    raise RuntimeError(f"OpenNI depth pixel format không hỗ trợ: {pixel_format}")
 
 
 class AstraCamera:
@@ -69,7 +86,7 @@ class AstraCamera:
             camera = _open_rgb(cv2)
             if camera.isOpened():
                 self._opencv = camera
-                return "OpenCV fallback"
+                return f"OpenCV fallback (không có depth: {str(openni_error).splitlines()[0][:80]})"
             camera.release()
             raise RuntimeError(
                 "Khong mo duoc Astra/OpenNI2 hoac camera OpenCV.\n"
@@ -77,7 +94,6 @@ class AstraCamera:
             )
 
     def read(self):
-        import cv2
         import numpy as np
 
         opened, bgr = self._opencv.read()
@@ -87,10 +103,7 @@ class AstraCamera:
         depth_mm = None
         if self._depth is not None:
             depth_frame = self._depth.read_frame()
-            depth_mm = np.array(
-                depth_frame.get_buffer_as_uint16(), dtype=np.uint16
-            ).reshape((depth_frame.height, depth_frame.width))
-            depth_mm = cv2.resize(depth_mm, (bgr.shape[1], bgr.shape[0]))
+            depth_mm = _depth_frame_to_mm(depth_frame, self._openni)
         return bgr, depth_mm
 
     def close(self) -> None:
@@ -122,7 +135,7 @@ def depth_at(depth, x: int, y: int, half: int = 5, min_mm: int = DEPTH_MIN_MM, m
     x = min(w - 1, max(0, int(x)))
     y = min(h - 1, max(0, int(y)))
     patch = depth[max(0, y - half):y + half + 1, max(0, x - half):x + half + 1]
-    valid = patch[(patch > min_mm) & (patch < max_mm)]
+    valid = patch[(patch > 0) & (patch >= min_mm) & (patch <= max_mm)]
     if valid.size == 0:
         return None
     return float(np.median(valid))

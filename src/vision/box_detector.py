@@ -11,8 +11,8 @@ MIN_AREA_PX = 400
 MAX_AREA_FRACTION = 0.5
 MIN_RECT_FILL = 0.80
 MAX_CORNERS = 6
-# FOV màu của Astra Pro theo ProE. Resize khung giữ nguyên FOV nên dùng được cho mọi kích thước khung.
-HFOV_DEG = 60.0
+# FOV dọc của camera màu Astra Pro theo ProE. Khung được cắt 4:3 và resize đều hai chiều (pixel vuông),
+# FOV dọc không đổi khi cắt/resize nên dùng được cho mọi kích thước khung.
 VFOV_DEG = 49.5
 
 
@@ -61,9 +61,8 @@ def detect_boxes(bgr: np.ndarray) -> list[Box]:
 
 
 def _focal_px(frame_w: int, frame_h: int) -> tuple[float, float]:
-    fx = (frame_w / 2) / math.tan(math.radians(HFOV_DEG) / 2)
-    fy = (frame_h / 2) / math.tan(math.radians(VFOV_DEG) / 2)
-    return fx, fy
+    f = (frame_h / 2) / math.tan(math.radians(VFOV_DEG) / 2)
+    return f, f
 
 
 def pixel_to_mm(px: float, py: float, z_mm: float, frame_w: int, frame_h: int) -> tuple[float, float]:
