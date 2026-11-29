@@ -1,5 +1,7 @@
 # Robot SCARA Parallel 4DOF
 
+![Giao diện camera Astra Pro phát hiện hộp](docs/gui_demo.png)
+
 ## 1. Giới thiệu
 
 Hệ thống điều khiển robot **SCARA song song 4 bậc tự do** gồm:
