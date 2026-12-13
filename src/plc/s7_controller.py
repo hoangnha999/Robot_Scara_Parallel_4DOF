@@ -1,11 +1,13 @@
 """Ket noi S7-1200 bang python-snap7 va map DB cach tay.
 
 DB phai tat Optimized block access. PLC phai bat PUT/GET.
-PC chi ghi vung lenh (tu byte 36). Vung toa do thuc (byte 0..33) do PLC ghi.
+DB dieu khien: PC chi ghi vung lenh (tu byte 36); toa do thuc do PLC ghi.
+DB19 rieng: PC ghi X/Y/phi tai byte 0..11 va trigger tai DBX12.0.
 """
 
 from __future__ import annotations
 
+import math
 import struct
 from dataclasses import dataclass
 
@@ -36,6 +38,14 @@ BIT_MOVE = 0
 BIT_JOG = 1
 BIT_STOP = 2
 BIT_HOME = 3
+
+# Nut Start/Stop rieng (mac dinh DB10): byte 0 PC ghi, byte 1 PLC ghi
+OFF_RUN_CMD = 0
+BIT_START = 0
+BIT_STOP_BTN = 1
+OFF_RUN_STATUS = 1
+BIT_RUNNING = 0
+BIT_RUN_FAULT = 1
 
 
 DB_STRUCT_NOTE = """\
@@ -229,6 +239,58 @@ class S7Robot:
             client.db_write(db, OFF_CMD, payload)
         except Exception as exc:
             raise RuntimeError(f"Khong ghi duoc DB{db}: {exc}") from exc
+
+    def write_vision_pose(self, x: float, y: float, phi: float) -> None:
+        if not all(math.isfinite(value) for value in (x, y, phi)) or not -180 <= phi <= 180:
+            raise ValueError("Tọa độ hoặc góc phi không hợp lệ.")
+        try:
+            payload = bytearray(struct.pack(">fff", x, y, phi))
+        except (OverflowError, struct.error) as exc:
+            raise ValueError("Tọa độ vượt phạm vi REAL của PLC.") from exc
+        client = self._require()
+        try:
+            client.db_write(19, 0, payload)
+        except Exception as exc:
+            raise RuntimeError(f"Không ghi được DB19.DBD0/4/8: {exc}") from exc
+
+    def read_vision_trigger(self) -> bool:
+        client = self._require()
+        try:
+            data = client.db_read(19, 12, 1)
+            return bool(data[0] & 1)
+        except Exception as exc:
+            raise RuntimeError(f"Không đọc được DB19.DBX12.0: {exc}") from exc
+
+    def set_vision_trigger(self, value: bool) -> None:
+        client = self._require()
+        try:
+            data = bytearray(client.db_read(19, 12, 1))
+            data[0] = (data[0] | 1) if value else (data[0] & 0xFE)
+            client.db_write(19, 12, data)
+        except Exception as exc:
+            raise RuntimeError(f"Không ghi được DB19.DBX12.0: {exc}") from exc
+
+    def set_run_button(self, db: int, bit: int, value: bool) -> None:
+        """Ghi bit Start/Stop (DBX0.0 / DBX0.1). Byte 0 chi PC ghi nen ghi ca byte."""
+        client = self._require()
+        try:
+            current = bytearray(client.db_read(db, OFF_RUN_CMD, 1))
+            if value:
+                current[0] |= 1 << bit
+            else:
+                current[0] &= ~(1 << bit) & 0xFF
+            client.db_write(db, OFF_RUN_CMD, current)
+        except Exception as exc:
+            raise RuntimeError(f"Khong ghi duoc DB{db}.DBX{OFF_RUN_CMD}.{bit}: {exc}") from exc
+
+    def read_run_status(self, db: int) -> tuple[bool, bool]:
+        """Doc (running, fault) tu DBX1.0 / DBX1.1 do PLC ghi."""
+        client = self._require()
+        try:
+            data = client.db_read(db, OFF_RUN_STATUS, 1)
+        except Exception as exc:
+            raise RuntimeError(f"Khong doc duoc DB{db}: {exc}") from exc
+        return _bit(data, 0, BIT_RUNNING), _bit(data, 0, BIT_RUN_FAULT)
 
     def _require(self):
         if not self.connected or self._client is None:

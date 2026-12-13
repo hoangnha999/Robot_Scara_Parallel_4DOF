@@ -8,3 +8,7 @@ Pillow>=10
 
 # Optional: For camera calibration
 scikit-image>=0.21
+
+# Nhận diện hộp bằng YOLO (models/best.pt). Cài torch CUDA trước:
+#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cu126
+ultralytics>=8.3

@@ -25,6 +25,13 @@ env/
 !*.example.json
 .DS_Store
 
+# Training
+datasets/
+runs/
+Anh_chup/
+*.pt
+!models/*.pt
+
 # OS
 Thumbs.db
 

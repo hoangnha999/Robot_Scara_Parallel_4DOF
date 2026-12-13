@@ -24,6 +24,19 @@ class Box:
     h: float
     angle: float
     corners: np.ndarray
+    conf: float | None = None  # độ tin cậy (chỉ có khi nhận diện bằng YOLO)
+
+
+def long_side_angle(corners: np.ndarray) -> float:
+    """Góc (độ) của cạnh dài hình chữ nhật so với trục x của ảnh, trong [-90, 90).
+
+    Trục y của ảnh hướng xuống nên góc âm là cạnh dài chếch lên trên, dương là chếch xuống dưới.
+    Cạnh dài là một đường thẳng không có chiều nên góc lấy modulo 180°.
+    """
+    pts = np.asarray(corners, dtype=float).reshape(4, 2)
+    edges = [pts[1] - pts[0], pts[2] - pts[1]]
+    dx, dy = max(edges, key=lambda e: math.hypot(*e))
+    return ((math.degrees(math.atan2(dy, dx)) + 90.0) % 180.0) - 90.0
 
 
 def _foreground_mask(gray: np.ndarray) -> np.ndarray:
@@ -52,10 +65,8 @@ def detect_boxes(bgr: np.ndarray) -> list[Box]:
         approx = cv2.approxPolyDP(contour, 0.03 * cv2.arcLength(contour, True), True)
         if len(approx) > MAX_CORNERS:
             continue
-        corners = cv2.boxPoints(((cx, cy), (w, h), angle)).astype(np.int32)
-        # Hộp chữ nhật đối xứng qua 90°, đưa góc về [-45, 45) để xoay ít nhất.
-        reported = ((angle + 45.0) % 90.0) - 45.0
-        boxes.append(Box(cx, cy, w, h, reported, corners))
+        points = cv2.boxPoints(((cx, cy), (w, h), angle))
+        boxes.append(Box(cx, cy, w, h, long_side_angle(points), points.astype(np.int32)))
     boxes.sort(key=lambda b: b.w * b.h, reverse=True)
     return boxes
 

@@ -12,12 +12,35 @@ RGB_WIDTH = 1280
 RGB_HEIGHT = 720
 
 
-def _open_rgb(cv2):
-    camera = cv2.VideoCapture(0, cv2.CAP_DSHOW)
+def _open_rgb(cv2, index: int = 0):
+    camera = cv2.VideoCapture(index, cv2.CAP_DSHOW)
     if camera.isOpened():
         camera.set(cv2.CAP_PROP_FRAME_WIDTH, RGB_WIDTH)
         camera.set(cv2.CAP_PROP_FRAME_HEIGHT, RGB_HEIGHT)
     return camera
+
+
+def list_rgb_cameras(max_index: int = 6, skip: tuple[int, ...] = ()) -> list[tuple[int, str]]:
+    """Dò các camera OpenCV (DSHOW) chỉ số 0..max_index-1. Chỉ số trong skip (đang dùng) coi như có sẵn."""
+    import cv2
+
+    found = []
+    for index in range(max_index):
+        if index in skip:
+            found.append((index, f"Camera {index} (đang dùng)"))
+            continue
+        camera = cv2.VideoCapture(index, cv2.CAP_DSHOW)
+        try:
+            if not camera.isOpened():
+                continue
+            camera.set(cv2.CAP_PROP_FRAME_WIDTH, RGB_WIDTH)
+            camera.set(cv2.CAP_PROP_FRAME_HEIGHT, RGB_HEIGHT)
+            ok, frame = camera.read()
+            if ok and frame is not None:
+                found.append((index, f"Camera {index} ({frame.shape[1]}×{frame.shape[0]})"))
+        finally:
+            camera.release()
+    return found
 
 
 def _depth_frame_to_mm(depth_frame, openni2):
@@ -44,9 +67,18 @@ class AstraCamera:
         self._depth = None
         self._opencv = None
 
-    def open(self) -> str:
+    def open(self, rgb_index: int = 0, use_depth: bool = True) -> str:
+        """Mở camera màu số rgb_index (OpenCV). use_depth: thêm luồng depth Astra qua OpenNI2."""
         import cv2
         import numpy as np
+
+        if not use_depth:
+            camera = _open_rgb(cv2, rgb_index)
+            if not camera.isOpened():
+                camera.release()
+                raise RuntimeError(f"Không mở được camera số {rgb_index}.")
+            self._opencv = camera
+            return f"Camera {rgb_index} (OpenCV, không depth)"
 
         try:
             try:
@@ -72,7 +104,7 @@ class AstraCamera:
 
             # OpenNI color stream does not deliver frames on Astra Pro here,
             # so color comes from the UVC camera via OpenCV (DSHOW avoids a crash with OpenNI).
-            camera = _open_rgb(cv2)
+            camera = _open_rgb(cv2, rgb_index)
             if not camera.isOpened():
                 camera.release()
                 raise RuntimeError("Khong mo duoc camera mau cua Astra.")
@@ -81,9 +113,9 @@ class AstraCamera:
             self._device = device
             self._depth = depth
             self._opencv = camera
-            return "Astra/OpenNI2"
+            return f"Astra/OpenNI2 (màu: camera {rgb_index})"
         except Exception as openni_error:
-            camera = _open_rgb(cv2)
+            camera = _open_rgb(cv2, rgb_index)
             if camera.isOpened():
                 self._opencv = camera
                 return f"OpenCV fallback (không có depth: {str(openni_error).splitlines()[0][:80]})"
@@ -107,16 +139,18 @@ class AstraCamera:
         return bgr, depth_mm
 
     def close(self) -> None:
-        if self._depth is not None:
+        depth, opencv, openni = self._depth, self._opencv, self._openni
+        self._depth = self._opencv = self._openni = self._device = None
+        if depth is not None:
             try:
-                self._depth.stop()
+                depth.stop()
             except Exception:
                 pass
-        if self._opencv is not None:
-            self._opencv.release()
-        if self._openni is not None:
+        if opencv is not None:
+            opencv.release()
+        if openni is not None:
             try:
-                self._openni.unload()
+                openni.unload()
             except Exception:
                 pass
 
