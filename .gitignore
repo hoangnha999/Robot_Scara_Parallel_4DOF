@@ -29,8 +29,12 @@ env/
 datasets/
 runs/
 Anh_chup/
+Log/camera_diagnostic.log
+giaodien/Log/camera_diagnostic.log
+giaodien/Log/OrbbecSDK.log.txt
+vision/Log/depth_diagnostic.log
 *.pt
-!models/*.pt
+!vision/models/*.pt
 
 # OS
 Thumbs.db

@@ -1,6 +1,6 @@
 """Nut START / STOP cho PLC S7-1200 (1214C DC/DC/DC) qua python-snap7, vung nho DB10.
 
-Chay:  python -m src.plc.start_stop_db10 [--ip 192.168.0.1] [--db 10]
+Chay:  python -m giaodien.plc.start_stop_db10 [--ip 192.168.0.1] [--db 10]
 
 DB10 (tat Optimized block access; bat PUT/GET trong TIA Portal):
   Byte 0  PC ghi   : .0 Start  .1 Stop         (DB10.DBX0.0, DB10.DBX0.1)

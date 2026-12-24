@@ -1,11 +1,16 @@
-"""Giao dien camera Astra Pro: khung mau (trai) va khung depth (phai)."""
+"""Giao diện camera Astra Pro với chế độ xem màu hoặc depth."""
 
 from __future__ import annotations
 
+import json
+import logging
 import math
-import sys
+import os
+import tempfile
+import threading
 import time
 import tkinter as tk
+from concurrent.futures import Future
 from datetime import datetime
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
@@ -17,11 +22,12 @@ from PIL import Image, ImageTk
 from ..db.snapshot_db import SnapshotDB
 from ..plc.s7_controller import BIT_START, BIT_STOP_BTN, S7Robot
 from ..plc.vision_gate import VisionGate
-from ..vision.astra_camera import (
-    DEPTH_HEIGHT, DEPTH_MAX_MM, DEPTH_MIN_MM, DEPTH_WIDTH, RGB_HEIGHT, RGB_WIDTH, depth_at, list_rgb_cameras,
+from vision.astra_camera import (
+    DEPTH_HEIGHT, DEPTH_MAX_MM, DEPTH_MIN_MM, DEPTH_WIDTH, RGB_HEIGHT, RGB_WIDTH, AstraCamera, depth_at,
+    list_rgb_cameras,
 )
-from ..vision.box_detector import detect_boxes, pixel_to_mm, side_lengths_mm
-from ..vision.yolo_detector import YoloBoxDetector
+from vision.box_detector import detect_boxes, pixel_to_mm, side_lengths_mm
+from vision.yolo_detector import YoloBoxDetector
 
 FRAME_W = 480
 FRAME_H = 360
@@ -33,14 +39,16 @@ BOX_LABELS = {"X": "X =", "Y": "Y =", "Z": "Z =", "W": "Rộng =", "H": "Cao =",
               "angle": "Góc lệch =", "angle_calib": "Góc sau calib ="}
 THUMB_W = 320
 THUMB_H = 240
-SNAPSHOT_DIR = Path(__file__).resolve().parents[2] / "Anh_chup"
+SNAPSHOT_DIR = Path(__file__).resolve().parents[1] / "Anh_chup"
 SNAPSHOT_DB = SNAPSHOT_DIR / "snapshots.db"
+TRANSLATION_FILE = Path(__file__).resolve().parents[1] / "config" / "camera_robot_translation.json"
 POLL_MS = 100
 PLC_POLL_MS = 200
+CAMERA_LOG = logging.getLogger("scara.camera")
 # Phần màn hình dành cho phần còn lại của cửa sổ (hộp tọa độ, thanh công cụ, terminal, viền cửa sổ).
 VIEW_MARGIN_W = 220
 VIEW_MARGIN_H = 420
-VIEW_MODES = {"both": "Hiển thị cả hai khung", "rgb": "Chỉ khung màu (RGB)", "depth": "Chỉ khung Depth"}
+VIEW_MODES = {"standard": "Khung màu 4:3", "rgb": "Khung màu đầy đủ", "depth": "Khung Depth"}
 
 BG = "#ffffff"
 PANEL = "#ffffff"
@@ -80,6 +88,20 @@ def _box_inside_zone(box, rect: tuple[int, int, int], margin: int = 2) -> bool:
     xs, ys = box.corners[:, 0], box.corners[:, 1]
     return bool(xs.min() >= x0 + margin and xs.max() <= x0 + side - margin
                 and ys.min() >= y0 + margin and ys.max() <= y0 + side - margin)
+
+
+def _box_intersects_zone(box, rect: tuple[int, int, int]) -> bool:
+    x0, y0, side = rect
+    corners = np.asarray(box.corners, dtype=np.float64).reshape(4, 2)
+    zone = np.array([[x0, y0], [x0 + side, y0], [x0 + side, y0 + side], [x0, y0 + side]])
+    edges = (corners[1] - corners[0], corners[2] - corners[1])
+    axes = ((1, 0), (0, 1), *[(-edge[1], edge[0]) for edge in edges])
+    for axis in axes:
+        box_projection = corners @ axis
+        zone_projection = zone @ axis
+        if box_projection.max() < zone_projection.min() or zone_projection.max() < box_projection.min():
+            return False
+    return True
 
 
 def _draw_zone(frame: np.ndarray, rect: tuple[int, int, int], scale: float, state: str) -> None:
@@ -203,11 +225,11 @@ class TeachPendant(tk.Tk):
         self.title("Camera Astra Pro — khoảng cách tâm hộp")
         self.configure(bg=BG)
 
-        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "vision"))
-        from astra_camera import AstraCamera
-
         self.camera = AstraCamera()
         self.camera_opened = False
+        self._camera_job = None
+        self._static_job = None
+        self._camera_first_frame = False
         self.camera_photo = None
         self.depth_photo = None
         self.camera_status = tk.StringVar(value="Camera chưa mở")
@@ -220,13 +242,20 @@ class TeachPendant(tk.Tk):
         self._active_cam_index = 0
         self.center_depth = tk.StringVar(value="-")
         self.object_height = tk.StringVar(value="-")
-        self.color_res = tk.StringVar(value=f"{RGB_WIDTH}×{RGB_HEIGHT} → {FRAME_W}×{FRAME_H}")
+        self.color_res = tk.StringVar(value="-")
+        self.rgb_source_size = tk.StringVar(value="-")
+        self.rgb_work_size = tk.StringVar(value="-")
         self.depth_res = tk.StringVar(value=f"{DEPTH_WIDTH}×{DEPTH_HEIGHT} → {FRAME_W}×{FRAME_H}")
 
-        self.view_mode = tk.StringVar(value="both")
+        self.view_mode = tk.StringVar(value="rgb")
+        self._last_color_view_mode = "rgb"
         self.flip_depth = tk.BooleanVar(value=False)
         self.yolo = YoloBoxDetector()
+        self._yolo_warmup = None
+        self._yolo_warmup_started = None
+        self._yolo_ready = False
         self.use_yolo = tk.BooleanVar(value=self.yolo.available)
+        self.enhance_lighting = tk.BooleanVar(value=False)
         self.plc = S7Robot()
         self.vision_gate = VisionGate()
         self.vision_status = tk.StringVar(value="DB19: chưa bật gửi (0/20)")
@@ -246,6 +275,7 @@ class TeachPendant(tk.Tk):
         self.box_mm = {key: tk.StringVar(value="-") for key in BOX_KEYS}
         self._plc_state = None
         self.log_text = None
+        self.log_auto_scroll = True
         self.last_color = None
         self.static_frame = None
         self.static_path = None
@@ -264,9 +294,31 @@ class TeachPendant(tk.Tk):
         if self.log_text is None:
             return
         stamp = datetime.now().strftime("%H:%M:%S")
+        top = None if self.log_auto_scroll else self.log_text.index("@0,0")
         self.log_text.configure(state="normal")
         self.log_text.insert("end", f"[{stamp}] {message}\n")
-        self.log_text.see("end")
+        if self.log_auto_scroll:
+            self.log_text.see("end")
+        else:
+            self.log_text.yview(top)
+        self.log_text.configure(state="disabled")
+
+    def _toggle_log_scroll(self) -> None:
+        self.log_auto_scroll = not self.log_auto_scroll
+        self.log_scroll_button.configure(text="⏸" if self.log_auto_scroll else "▶")
+        self._show_log_scroll_hint()
+        if self.log_auto_scroll:
+            self.log_text.see("end")
+
+    def _show_log_scroll_hint(self, _event=None) -> None:
+        self.log_hint.configure(text="Dừng cuộn" if self.log_auto_scroll else "Tiếp tục cuộn")
+
+    def _clear_log_hint(self, _event=None) -> None:
+        self.log_hint.configure(text="")
+
+    def _clear_log(self) -> None:
+        self.log_text.configure(state="normal")
+        self.log_text.delete("1.0", "end")
         self.log_text.configure(state="disabled")
 
     def _open_sheet(self, key: str) -> None:
@@ -289,6 +341,7 @@ class TeachPendant(tk.Tk):
                         bordercolor=ACCENT, lightcolor=ACCENT, darkcolor=ACCENT)
         style.map("TButton", background=[("active", ACCENT_DARK), ("pressed", ACCENT_DARK)],
                   foreground=[("disabled", "#bbdefb")])
+        style.configure("Terminal.TButton", font=("Segoe UI Symbol", 11), padding=(4, 1))
         style.configure("TCheckbutton", background=BG, foreground=TEXT, font=("Segoe UI", 10))
         style.map("TCheckbutton", background=[("active", ACCENT_LIGHT)])
         style.configure("TEntry", fieldbackground=PANEL, foreground=TEXT, bordercolor=BORDER, lightcolor=BORDER)
@@ -370,6 +423,8 @@ class TeachPendant(tk.Tk):
         ttk.Checkbutton(cam_bar, text="Lật depth ngang", variable=self.flip_depth).pack(side="left", padx=6)
         ttk.Checkbutton(cam_bar, text="Dùng YOLO", variable=self.use_yolo, command=self._rerender_static,
                         state="normal" if self.yolo.available else "disabled").pack(side="left", padx=6)
+        ttk.Checkbutton(cam_bar, text="CLAHE (YOLO)", variable=self.enhance_lighting, command=self._rerender_static,
+                        state="normal" if self.yolo.available else "disabled").pack(side="left", padx=6)
         ttk.Label(cam_bar, textvariable=self.camera_status, style="Muted.TLabel").pack(side="left", padx=8)
 
         src_bar = ttk.Frame(self, padding=(12, 0, 12, 0))
@@ -400,7 +455,23 @@ class TeachPendant(tk.Tk):
 
         log_frame = ttk.Frame(self, padding=(12, 4, 12, 0))
         log_frame.pack(side="bottom", fill="x")
-        ttk.Label(log_frame, text="Terminal", style="Muted.TLabel").pack(anchor="w")
+        log_header = ttk.Frame(log_frame)
+        log_header.pack(fill="x")
+        ttk.Label(log_header, text="Terminal", style="Muted.TLabel").pack(side="left")
+        self.log_clear_button = ttk.Button(log_header, text="🗑", width=3, style="Terminal.TButton",
+                                           command=self._clear_log)
+        self.log_clear_button.pack(side="right")
+        self.log_scroll_button = ttk.Button(log_header, text="⏸", width=3, style="Terminal.TButton",
+                                            command=self._toggle_log_scroll)
+        self.log_scroll_button.pack(side="right", padx=(0, 4))
+        self.log_hint = ttk.Label(log_header, text="", style="Muted.TLabel")
+        self.log_hint.pack(side="right", padx=6)
+        for event in ("<Enter>", "<FocusIn>"):
+            self.log_scroll_button.bind(event, self._show_log_scroll_hint)
+            self.log_clear_button.bind(event, lambda _event: self.log_hint.configure(text="Xóa terminal"))
+        for event in ("<Leave>", "<FocusOut>"):
+            self.log_scroll_button.bind(event, self._clear_log_hint)
+            self.log_clear_button.bind(event, self._clear_log_hint)
         log_box = ttk.Frame(log_frame)
         log_box.pack(fill="x")
         scroll = ttk.Scrollbar(log_box, orient="vertical")
@@ -416,6 +487,9 @@ class TeachPendant(tk.Tk):
         images.pack(fill="both", expand=True)
         blank = ImageTk.PhotoImage(Image.new("RGB", (FRAME_W, FRAME_H), (227, 242, 253)))
         self.blank_photo = blank
+        self.blank_color_photo = ImageTk.PhotoImage(
+            Image.new("RGB", (FRAME_H * RGB_WIDTH // RGB_HEIGHT, FRAME_H), (227, 242, 253))
+        )
         box = ttk.LabelFrame(images, text=f" Tọa độ camera (Z giả định {FIXED_COORDINATE_Z_MM} mm) ",
                              style="Pose.TLabelframe", padding=(12, 8, 12, 8))
         box.pack(side="left", padx=(0, 12), anchor="n")
@@ -425,6 +499,12 @@ class TeachPendant(tk.Tk):
             ttk.Label(box, text=BOX_LABELS[key], width=15).grid(row=row, column=0, sticky="w", pady=3)
             ttk.Label(box, textvariable=self.box_px[key], style="Depth.TLabel").grid(row=row, column=1, padx=(0, 12), sticky="e")
             ttk.Label(box, textvariable=self.box_mm[key], style="Depth.TLabel").grid(row=row, column=2, sticky="e")
+        for row, (label, variable) in enumerate(
+                (("RGB gốc (px):", self.rgb_source_size), ("RGB xử lý (px):", self.rgb_work_size)),
+                start=len(BOX_KEYS) + 1):
+            ttk.Label(box, text=label, style="Muted.TLabel").grid(row=row, column=0, sticky="w", pady=3)
+            ttk.Label(box, textvariable=variable, style="Muted.TLabel").grid(
+                row=row, column=1, columnspan=2, sticky="w", pady=3)
         host = ttk.Frame(images)
         host.pack(side="left", fill="both", expand=True)
         host.grid_rowconfigure(0, weight=1)
@@ -443,7 +523,7 @@ class TeachPendant(tk.Tk):
         title.pack(fill="x")
         ttk.Label(title, text="Màu (RGB)", style="Muted.TLabel").pack(side="left")
         ttk.Label(title, textvariable=self.color_res, style="Muted.TLabel").pack(side="right")
-        self.camera_label = tk.Label(self.color_panel, bg=FRAME_BG, image=blank, bd=0)
+        self.camera_label = tk.Label(self.color_panel, bg=FRAME_BG, image=self.blank_color_photo, bd=0)
         self.camera_label.pack()
         self.camera_label.bind("<ButtonPress-1>", self._start_zone_drag)
         self.camera_label.bind("<B1-Motion>", self._move_zone_drag)
@@ -479,20 +559,23 @@ class TeachPendant(tk.Tk):
             self.view_canvas.yview_scroll(-1 if event.delta > 0 else 1, "units")
 
     def _apply_view(self) -> None:
-        """Hiện cả hai khung hoặc chỉ một khung (khi cửa sổ không đủ chỗ)."""
+        """Chỉ hiển thị một khung màu hoặc depth tại một thời điểm."""
         mode = self.view_mode.get()
         self.color_panel.pack_forget()
         self.depth_panel.pack_forget()
-        if mode in ("both", "rgb"):
-            self.color_panel.pack(side="left", padx=(0, 12), anchor="n")
-        if mode in ("both", "depth"):
+        if mode == "depth":
             self.depth_panel.pack(side="left", anchor="n")
+        else:
+            self._last_color_view_mode = mode
+            self.color_panel.pack(side="left", anchor="n")
+            if not self.camera_opened and self.static_frame is None:
+                self.camera_label.configure(image=self.blank_color_photo if mode == "rgb" else self.blank_photo)
         if self.state() == "normal":
             self.geometry("")
         self._rerender_static()
 
     def _toggle_view(self) -> None:
-        self.view_mode.set("depth" if self.view_mode.get() == "rgb" else "rgb")
+        self.view_mode.set(self._last_color_view_mode if self.view_mode.get() == "depth" else "depth")
         self._apply_view()
 
     def _connect_plc(self) -> None:
@@ -739,29 +822,49 @@ class TeachPendant(tk.Tk):
     def _open_camera(self) -> None:
         if self.camera_opened:
             return
+        if self._static_job is not None:
+            self.after_cancel(self._static_job)
+            self._static_job = None
         self.static_frame = None
         index = self._selected_camera_index()
+        CAMERA_LOG.info("Mở camera %s; depth=%s; YOLO=%s.",
+                        index, self.use_astra_depth.get(), self.use_yolo.get())
+        self.camera_status.set("Đang mở camera...")
+        self.update_idletasks()
         try:
             backend = self.camera.open(rgb_index=index, use_depth=self.use_astra_depth.get())
         except Exception as exc:
+            CAMERA_LOG.exception("Mở camera thất bại.")
             self.camera_status.set("Không mở được camera")
             self._log(f"Camera lỗi: {exc}")
             messagebox.showerror("Camera Astra", str(exc))
             return
         self._active_cam_index = index
         self.camera_opened = True
+        self._camera_first_frame = True
+        CAMERA_LOG.info("Đã mở %s; chuẩn bị đọc khung hình đầu tiên.", backend)
         self.camera_status.set(f"Đang chạy — {backend}")
         self._log(f"Camera đã mở ({backend})")
         self._update_camera()
 
     def _close_camera(self) -> None:
         self._stop_vision("Đã dừng gửi DB19 do dừng camera.")
+        if self._static_job is not None:
+            self.after_cancel(self._static_job)
+            self._static_job = None
+        if self._camera_job is not None:
+            self.after_cancel(self._camera_job)
+            self._camera_job = None
         if not self.camera_opened:
             if self.static_frame is not None:
                 self._clear_image()
             return
         self.camera_opened = False
-        self.camera.close()
+        try:
+            self.camera.close()
+        except Exception as exc:
+            self._log(f"Lỗi đóng camera: {exc}")
+            messagebox.showerror("Camera Astra", f"Lỗi đóng camera: {exc}")
         self.camera_status.set("Camera đã dừng")
         self._reset_display()
         self._log("Camera đã dừng")
@@ -770,8 +873,11 @@ class TeachPendant(tk.Tk):
         self.last_color = None
         self.last_render = None
         self.last_depth = None
-        self.camera_label.configure(image=self.blank_photo)
+        self.camera_label.configure(image=self.blank_color_photo if self.view_mode.get() == "rgb" else self.blank_photo)
         self.depth_label.configure(image=self.blank_photo)
+        self.color_res.set("-")
+        self.rgb_source_size.set("-")
+        self.rgb_work_size.set("-")
         self._update_box_panel([])
         self._update_transform_sheet()
         self.center_depth.set("-")
@@ -801,7 +907,7 @@ class TeachPendant(tk.Tk):
         self._box_count = -1
         self.camera_status.set(f"Ảnh test: {Path(path).name}")
         self._log(f"Đã mở ảnh test: {path} ({frame.shape[1]}×{frame.shape[0]})")
-        self._render_frame(frame, None)
+        self._render_with_loading(frame, None)
 
     def _clear_image(self) -> None:
         self.static_frame = None
@@ -811,9 +917,12 @@ class TeachPendant(tk.Tk):
 
     def _rerender_static(self) -> None:
         """Vẽ lại ảnh test khi đổi YOLO hoặc kiểu khung hiển thị."""
+        if self._static_job is not None:
+            self.after_cancel(self._static_job)
+            self._static_job = None
         if self.static_frame is not None and not self.camera_opened:
             self._box_count = -1
-            self._render_frame(self.static_frame, None)
+            self._render_with_loading(self.static_frame, None)
 
     @property
     def snapshot_db(self) -> SnapshotDB:
@@ -910,9 +1019,13 @@ class TeachPendant(tk.Tk):
             sheet._refresh(select=snapshot_id)
 
     def _detect_in_zone(self, work: np.ndarray, zone: tuple[int, int, int] | None):
-        """Nhận diện chỉ trong vùng canh chỉnh (nếu bật): cắt vùng, chạy detector rồi cộng lại toạ độ khung làm việc."""
+        """YOLO dùng toàn cảnh; chỉ giữ vật chạm vùng. Bộ nhận diện truyền thống vẫn dùng ảnh vùng."""
         if zone is None:
             return self._detect_boxes(work)
+        if self.use_yolo.get():
+            boxes = self._detect_boxes(work)
+            if self.detector_used == "yolo":
+                return [box for box in boxes if _box_intersects_zone(box, zone)]
         x0, y0, side = zone
         boxes = self._detect_boxes(np.ascontiguousarray(work[y0:y0 + side, x0:x0 + side]))
         offset = np.array([x0, y0])
@@ -929,7 +1042,7 @@ class TeachPendant(tk.Tk):
                 if self.yolo._model is None:
                     self._log("Đang nạp model YOLO (lần đầu mất vài giây)...")
                     self.update_idletasks()
-                boxes = self.yolo.detect(work)
+                boxes = self.yolo.detect(work, enhance_lighting=self.enhance_lighting.get())
                 self.detector_used = "yolo"
                 return boxes
             except Exception as exc:
@@ -937,6 +1050,56 @@ class TeachPendant(tk.Tk):
                 self._log(f"YOLO lỗi, chuyển sang xử lý ảnh truyền thống: {exc}")
         self.detector_used = "classic"
         return detect_boxes(work)
+
+    def _prepare_yolo(self, frame: np.ndarray) -> bool:
+        if not self.use_yolo.get() or self._yolo_ready:
+            return True
+        if self._yolo_warmup is None:
+            future = Future()
+            self._yolo_warmup = future
+            self._yolo_warmup_started = time.monotonic()
+            detector = self.yolo
+            src_h, src_w = frame.shape[:2]
+            if self.view_mode.get() == "rgb":
+                size = (FRAME_H * src_w // src_h, FRAME_H)
+                image = cv2.resize(frame, size, interpolation=cv2.INTER_AREA)
+            else:
+                image = cv2.resize(_crop_4x3(frame), (FRAME_W, FRAME_H), interpolation=cv2.INTER_AREA)
+            enhance_lighting = self.enhance_lighting.get()
+
+            def warmup():
+                try:
+                    detector.detect(image, enhance_lighting=enhance_lighting)
+                except Exception as exc:
+                    future.set_exception(exc)
+                else:
+                    future.set_result(None)
+
+            self._log("Đang khởi động YOLO; hình camera hiển thị trước, chưa nhận diện.")
+            threading.Thread(target=warmup, name="yolo-warmup", daemon=True).start()
+            return False
+        if not self._yolo_warmup.done():
+            return False
+        try:
+            self._yolo_warmup.result()
+        except Exception as exc:
+            CAMERA_LOG.exception("Khởi động YOLO thất bại.")
+            self.use_yolo.set(False)
+            self._yolo_warmup = None
+            self._log(f"YOLO lỗi, chuyển sang xử lý ảnh truyền thống: {exc}")
+        else:
+            self._yolo_ready = True
+            CAMERA_LOG.info("YOLO sẵn sàng sau %.2f giây.", time.monotonic() - self._yolo_warmup_started)
+            self._log("YOLO đã sẵn sàng.")
+        return True
+
+    def _render_with_loading(self, frame: np.ndarray, depth: np.ndarray | None) -> None:
+        ready = self._prepare_yolo(frame)
+        if not ready and (self.vision_gate.armed or self._vision_pulse_job is not None):
+            self._stop_vision("Đã dừng gửi DB19 trong khi YOLO khởi động.")
+        self._render_frame(frame, depth, preview=not ready)
+        if not ready and self.static_frame is not None and not self.camera_opened:
+            self._static_job = self.after(POLL_MS, self._rerender_static)
 
     def _vision_configuration(self) -> tuple:
         if not self.camera_opened or self.last_render is None:
@@ -946,6 +1109,8 @@ class TeachPendant(tk.Tk):
         sheet = self._sheets.get("transform")
         if sheet is None or not sheet.winfo_exists():
             raise ValueError("Mở Ma trận camera → robot và chọn Camera realtime.")
+        if sheet.translation_load_error:
+            raise ValueError("Không đọc được a, b, c đã lưu; kiểm tra và lưu lại trước khi gửi DB19.")
         if sheet.mode.get() != "live" or sheet.direction.get() != "forward":
             raise ValueError("Chọn Tính C = A × B và Camera realtime trong sheet ma trận.")
         matrix = tuple(tuple(value.get().strip() for value in row) for row in sheet.matrix)
@@ -956,7 +1121,8 @@ class TeachPendant(tk.Tk):
             raise ValueError("Phần xoay của A không phải ma trận xoay hợp lệ.")
         render = self.last_render
         return (matrix, render["zone"], render["work_w"], render["mode"], render["src_size"],
-                self._active_cam_index, render["detector"])
+                self._active_cam_index, render["detector"],
+                self.enhance_lighting.get() if render["detector"] == "yolo" else False)
 
     def _show_vision_status(self) -> None:
         self.vision_status.set(f"DB19 ({self.vision_gate.count}/20): {self.vision_gate.status}")
@@ -1080,24 +1246,34 @@ class TeachPendant(tk.Tk):
             self._show_vision_status()
 
     def _update_camera(self) -> None:
+        self._camera_job = None
         if not self.camera_opened:
             return
         try:
             frame, depth = self.camera.read()
+            if self._camera_first_frame:
+                CAMERA_LOG.info("Đã đọc khung hình đầu tiên; chuẩn bị xử lý và hiển thị.")
+            self._render_with_loading(frame, depth)
+            if self._camera_first_frame:
+                CAMERA_LOG.info("Đã hiển thị khung hình đầu tiên.")
+                self._camera_first_frame = False
         except Exception as exc:
+            CAMERA_LOG.exception("Đọc hoặc xử lý khung hình thất bại.")
             self.camera_opened = False
-            self.camera_point = None
-            self.object_height.set("-")
             self._stop_vision("Đã dừng gửi DB19 do mất camera.")
-            self._update_transform_sheet()
-            self.camera_status.set("Camera bị ngắt")
-            self._log(f"Camera bị ngắt: {exc}")
+            try:
+                self.camera.close()
+            except Exception as cleanup_error:
+                exc = RuntimeError(f"{exc}; lỗi đóng camera: {cleanup_error}")
+            self._reset_display()
+            self.camera_status.set("Camera hoặc xử lý ảnh bị lỗi")
+            self._log(f"Camera hoặc xử lý ảnh bị lỗi: {exc}")
             messagebox.showerror("Camera Astra", str(exc))
             return
-        self._render_frame(frame, depth)
-        self.after(POLL_MS, self._update_camera)
+        if self.camera_opened:
+            self._camera_job = self.after(POLL_MS, self._update_camera)
 
-    def _render_frame(self, frame: np.ndarray, depth: np.ndarray | None) -> None:
+    def _render_frame(self, frame: np.ndarray, depth: np.ndarray | None, *, preview: bool = False) -> None:
         mode = self.view_mode.get()
         src_h, src_w = frame.shape[:2]
         # Nhận diện hộp luôn chạy trên khung làm việc cao FRAME_H. Chế độ RGB một khung giữ cả khung 16:9
@@ -1115,7 +1291,7 @@ class TeachPendant(tk.Tk):
         off_x = (work_w - FRAME_W) // 2
         self.last_color = work.copy()
         zone = _zone_rect(work_w, self.zone_pct.get(), self.zone_offset) if self.use_zone.get() else None
-        boxes = self._detect_in_zone(work, zone)
+        boxes = [] if preview else self._detect_in_zone(work, zone)
         zone_state = "idle"
         if zone is not None and boxes:
             zone_state = "ok" if _box_inside_zone(boxes[0], zone) else "edge"
@@ -1124,10 +1300,10 @@ class TeachPendant(tk.Tk):
             _draw_zone(view, zone, scale, zone_state)
         for box in boxes:
             cv2.drawContours(view, [(box.corners * scale).astype(np.int32)], 0, (0, 200, 0), thick)
-            label = f"{box.angle:+.0f} deg" if box.conf is None else f"box {box.conf:.2f} | {box.angle:+.0f} deg"
+            label = f"{box.angle:+.0f} deg" if box.conf is None else f"fomex {box.conf:.2f} | {box.angle:+.0f} deg"
             _draw_label(view, label, box.corners, scale)
             _draw_orientation(view, box, scale)
-        if len(boxes) != self._box_count:
+        if not preview and len(boxes) != self._box_count:
             self._box_count = len(boxes)
             if boxes:
                 b = boxes[0]
@@ -1140,39 +1316,47 @@ class TeachPendant(tk.Tk):
             cv2.drawMarker(view, (int(boxes[0].cx * scale), int(boxes[0].cy * scale)),
                            (0, 255, 255), cv2.MARKER_CROSS, int(20 * scale), thick)
         _draw_axes(view, scale)
-        self.last_render = {
+        self.last_render = None if preview else {
             "boxes": boxes, "scale": scale, "off_x": off_x, "work_w": work_w, "mode": mode, "zone": zone,
             "annotated": view.copy(), "src_size": (src_w, src_h), "detector": self.detector_used,
         }
         self.color_res.set(f"{src_w}×{src_h} → {view_w}×{view_h}")
+        self.rgb_source_size.set(f"{src_w}×{src_h}")
+        self.rgb_work_size.set(f"{work.shape[1]}×{work.shape[0]}")
 
         if depth is not None:
             depth = _orient_depth(depth, self.flip_depth.get())
             work_depth = cv2.resize(depth, (FRAME_W, FRAME_H), interpolation=cv2.INTER_NEAREST)
             self.last_depth = work_depth
-            depth_view = _colorize_depth(depth if mode == "depth" else work_depth)
-            dh, dw = depth_view.shape[:2]
-            depth_position = _box_depth_position(boxes[0], off_x) if boxes else None
-            if depth_position is not None:
-                depth_x, depth_y = depth_position
-                cv2.drawMarker(depth_view, (depth_x * dw // FRAME_W, depth_y * dh // FRAME_H),
-                               (255, 255, 255), cv2.MARKER_CROSS, 20 * dw // FRAME_W, 2)
-            self.depth_res.set(f"{depth.shape[1]}×{depth.shape[0]} → {dw}×{dh}")
         else:
-            dw, dh = (DEPTH_WIDTH, DEPTH_HEIGHT) if mode == "depth" else (FRAME_W, FRAME_H)
-            self.depth_res.set(f"- → {dw}×{dh}")
             self.last_depth = None
-            depth_view = np.zeros((dh, dw, 3), dtype=np.uint8)
-            cv2.putText(depth_view, "không có depth", (dw // 2 - 110, dh // 2),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.8, (200, 200, 200), 2)
+        if mode == "depth":
+            if depth is not None:
+                depth_view = _colorize_depth(depth)
+                dh, dw = depth_view.shape[:2]
+                depth_position = _box_depth_position(boxes[0], off_x) if boxes else None
+                if depth_position is not None:
+                    depth_x, depth_y = depth_position
+                    cv2.drawMarker(depth_view, (depth_x * dw // FRAME_W, depth_y * dh // FRAME_H),
+                                   (255, 255, 255), cv2.MARKER_CROSS, 20 * dw // FRAME_W, 2)
+                self.depth_res.set(f"{depth.shape[1]}×{depth.shape[0]} → {dw}×{dh}")
+            else:
+                dw, dh = DEPTH_WIDTH, DEPTH_HEIGHT
+                self.depth_res.set(f"- → {dw}×{dh}")
+                depth_view = np.zeros((dh, dw, 3), dtype=np.uint8)
+                cv2.putText(depth_view, "không có depth", (dw // 2 - 110, dh // 2),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.8, (200, 200, 200), 2)
+            self.depth_photo = ImageTk.PhotoImage(Image.fromarray(cv2.cvtColor(depth_view, cv2.COLOR_BGR2RGB)))
+            self.depth_label.configure(image=self.depth_photo)
 
         self._update_box_panel(boxes, scale, off_x, work_w)
+        if preview:
+            self.center_depth.set("đang khởi động YOLO")
         self._update_transform_sheet()
-        self._process_vision_frame(boxes, zone)
+        if not preview:
+            self._process_vision_frame(boxes, zone)
         self.camera_photo = ImageTk.PhotoImage(Image.fromarray(cv2.cvtColor(view, cv2.COLOR_BGR2RGB)))
         self.camera_label.configure(image=self.camera_photo)
-        self.depth_photo = ImageTk.PhotoImage(Image.fromarray(cv2.cvtColor(depth_view, cv2.COLOR_BGR2RGB)))
-        self.depth_label.configure(image=self.depth_photo)
 
     def _on_close(self) -> None:
         self._close_camera()
@@ -1224,9 +1408,46 @@ def _calculate_translation(matrix_values, camera_values, robot_values) -> np.nda
     return translation
 
 
+def _load_saved_translation() -> tuple[float, float, float] | None:
+    try:
+        with TRANSLATION_FILE.open("r", encoding="utf-8") as stream:
+            data = json.load(stream)
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Không đọc được tệp a, b, c: {exc}") from exc
+    values = data.get("translation_mm") if isinstance(data, dict) else None
+    if (not isinstance(values, list) or len(values) != 3
+            or any(isinstance(value, bool) or not isinstance(value, (int, float)) for value in values)):
+        raise ValueError("Tệp a, b, c phải chứa ba số trong translation_mm.")
+    try:
+        result = tuple(float(value) for value in values)
+    except (OverflowError, ValueError) as exc:
+        raise ValueError("Giá trị a, b, c vượt phạm vi số cho phép.") from exc
+    if not all(math.isfinite(value) for value in result):
+        raise ValueError("Các giá trị a, b, c phải là số hữu hạn.")
+    return result
+
+
+def _write_saved_translation(values: tuple[float, float, float]) -> None:
+    TRANSLATION_FILE.parent.mkdir(parents=True, exist_ok=True)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=TRANSLATION_FILE.parent,
+                prefix=".translation-", suffix=".tmp", delete=False) as stream:
+            temporary = Path(stream.name)
+            json.dump({"translation_mm": values}, stream, ensure_ascii=False, allow_nan=False, indent=2)
+            stream.write("\n")
+        os.replace(temporary, TRANSLATION_FILE)
+    finally:
+        if temporary is not None and temporary.exists():
+            temporary.unlink()
+
+
 class TransformSheet(_Sheet):
     def __init__(self, app: TeachPendant) -> None:
-        super().__init__(app, "Ma trận camera → robot", "900x420")
+        super().__init__(app, "Ma trận camera → robot", "940x520")
         self.protocol("WM_DELETE_WINDOW", self.withdraw)
         self.mode = tk.StringVar(value="manual")
         self.direction = tk.StringVar(value="forward")
@@ -1235,6 +1456,24 @@ class TransformSheet(_Sheet):
         self.matrix = [[tk.StringVar(value=value) for value in row] for row in defaults]
         self.manual_translation = [self.matrix[row][3] for row in range(3)]
         self.live_translation = [tk.StringVar(value=value) for value in ("60", "380", "560")]
+        self.saved_translation_input = [tk.StringVar() for _ in range(3)]
+        self.translation_load_error = None
+        try:
+            saved_translation = _load_saved_translation()
+        except ValueError as exc:
+            self.translation_load_error = str(exc)
+            saved_translation = None
+        if saved_translation is not None:
+            for variables in (self.manual_translation, self.live_translation, self.saved_translation_input):
+                for variable, value in zip(variables, saved_translation):
+                    variable.set(repr(value))
+        if self.translation_load_error:
+            saved_message = f"{self.translation_load_error} Nhập lại và lưu trước khi gửi DB19."
+        elif saved_translation is not None:
+            saved_message = "Đã tải a, b, c. Sửa trực tiếp ma trận không tự lưu."
+        else:
+            saved_message = "Chưa lưu a, b, c. Sửa trực tiếp ma trận không tự lưu."
+        self.saved_translation_status = tk.StringVar(value=saved_message)
         self.manual_point = [tk.StringVar() for _ in range(3)]
         self.live_point = [tk.StringVar(value="-") for _ in range(3)]
         self.robot_input = [tk.StringVar() for _ in range(3)]
@@ -1265,6 +1504,16 @@ class TransformSheet(_Sheet):
                                      command=self._mode_changed)
             button.pack(side="left", padx=8)
             self.source_buttons.append(button)
+
+        saved_bar = ttk.Frame(body)
+        saved_bar.pack(anchor="w", pady=(8, 0))
+        ttk.Label(saved_bar, text="a, b, c (mm):").pack(side="left")
+        for label, variable in zip(("a", "b", "c"), self.saved_translation_input):
+            ttk.Label(saved_bar, text=f"{label} =").pack(side="left", padx=(8, 2))
+            ttk.Entry(saved_bar, textvariable=variable, width=9).pack(side="left")
+        ttk.Button(saved_bar, text="Lưu", command=self._save_translation).pack(side="left", padx=10)
+        ttk.Label(body, textvariable=self.saved_translation_status, wraplength=850,
+                  style="Muted.TLabel").pack(anchor="w", pady=(4, 0))
 
         matrices = ttk.Frame(body)
         matrices.pack(anchor="w", pady=16)
@@ -1305,7 +1554,39 @@ class TransformSheet(_Sheet):
         for variable in ([item for row in self.matrix for item in row] + self.live_translation
                          + self.manual_point + self.robot_input):
             variable.trace_add("write", self._recalculate)
+        for variable in self.saved_translation_input:
+            variable.trace_add("write", self._saved_translation_edited)
         self.set_camera_point(self.camera_point)
+
+    def _saved_translation_edited(self, *_args) -> None:
+        if self.translation_load_error:
+            self.saved_translation_status.set(
+                f"{self.translation_load_error} Nhập lại và lưu trước khi gửi DB19.")
+        else:
+            self.saved_translation_status.set("Giá trị mới chưa lưu; bấm Lưu để dùng chung hai chế độ.")
+
+    def _save_translation(self) -> None:
+        try:
+            values = tuple(float(variable.get().strip()) for variable in self.saved_translation_input)
+            if not all(math.isfinite(value) for value in values):
+                raise ValueError("a, b, c phải là số hữu hạn.")
+        except ValueError:
+            self.saved_translation_status.set("Nhập đủ a, b, c là các số hữu hạn trước khi lưu.")
+            return
+
+        self.app._stop_vision("Đã dừng gửi DB19 để lưu a, b, c.")
+        try:
+            _write_saved_translation(values)
+        except OSError as exc:
+            self.saved_translation_status.set(f"Không lưu được a, b, c: {exc}")
+            self.app._log(f"Lỗi lưu a, b, c: {exc}")
+            return
+        for variables in (self.manual_translation, self.live_translation):
+            for variable, value in zip(variables, values):
+                variable.set(repr(value))
+        self.translation_load_error = None
+        self.saved_translation_status.set("Đã lưu và áp dụng cho cả hai chế độ. Sửa trực tiếp ma trận không tự lưu.")
+        self.app._log("Đã lưu a, b, c cho ma trận camera → robot; cần kiểm tra hiệu chuẩn trước khi gửi DB19.")
 
     def _mode_changed(self) -> None:
         live = self.mode.get() == "live"
@@ -1392,6 +1673,8 @@ class TransformSheet(_Sheet):
         translation = self.calculated_translation.copy()
         targets = self.live_translation if self.mode.get() == "live" else self.manual_translation
         for variable, value in zip(targets, translation):
+            variable.set(repr(float(value)))
+        for variable, value in zip(self.saved_translation_input, translation):
             variable.set(repr(float(value)))
         self.direction.set("forward")
         self._mode_changed()

@@ -15,15 +15,18 @@ setup(
     author_email="hoangnha999@example.com",
     url="https://github.com/hoangnha999/Robot_Scara_Parallel_4DOF",
     license="Proprietary",
-    packages=find_packages(where="src"),
-    package_dir={"": "src"},
-    python_requires=">=3.8",
+    packages=find_packages(include=["giaodien", "giaodien.*", "vision", "vision.*"]),
+    py_modules=["run"],
+    package_data={"vision": ["models/*.pt"]},
+    python_requires=">=3.12",
     install_requires=[
         "python-snap7>=1.3",
         "opencv-python>=4.8",
         "numpy>=1.24",
         "Pillow>=10",
         "scikit-image>=0.21",
+        "openni>=2.3",
+        "ultralytics>=8.3",
     ],
     extras_require={
         "dev": [
@@ -35,16 +38,13 @@ setup(
     },
     entry_points={
         "console_scripts": [
-            "robot-scara=gui.main_window:main",
+            "robot-scara=run:main",
         ],
     },
     classifiers=[
         "Development Status :: 3 - Alpha",
         "Intended Audience :: Manufacturing",
         "Programming Language :: Python :: 3",
-        "Programming Language :: Python :: 3.8",
-        "Programming Language :: Python :: 3.9",
-        "Programming Language :: Python :: 3.10",
-        "Programming Language :: Python :: 3.11",
+        "Programming Language :: Python :: 3.12",
     ],
 )

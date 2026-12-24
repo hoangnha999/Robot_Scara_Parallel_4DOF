@@ -9,6 +9,11 @@ Pillow>=10
 # Optional: For camera calibration
 scikit-image>=0.21
 
-# Nhận diện hộp bằng YOLO (models/best.pt). Cài torch CUDA trước:
-#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cu126
+# Python binding cho camera Astra Pro (cần cài driver và OpenNI2 riêng)
+openni>=2.3
+
+# Nhận diện hộp bằng YOLO (vision/models/best.pt)
 ultralytics>=8.3
+
+# Chạy bộ kiểm thử
+pytest>=7.0

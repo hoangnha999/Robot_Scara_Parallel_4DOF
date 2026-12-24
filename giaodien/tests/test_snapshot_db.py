@@ -1,4 +1,4 @@
-from src.db.snapshot_db import SnapshotDB
+from giaodien.db.snapshot_db import SnapshotDB
 
 
 def _info(**extra):

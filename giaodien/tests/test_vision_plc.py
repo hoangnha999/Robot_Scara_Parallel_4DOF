@@ -5,9 +5,9 @@ from unittest.mock import patch
 
 import numpy as np
 
-from src.gui.main_window import TeachPendant
-from src.plc.s7_controller import S7Robot
-from src.plc.vision_gate import VisionGate
+from giaodien.gui.main_window import TeachPendant
+from giaodien.plc.s7_controller import S7Robot
+from giaodien.plc.vision_gate import VisionGate
 
 
 class FakeClient:
@@ -175,7 +175,67 @@ class VisionPlcTests(unittest.TestCase):
         self.assertFalse(gate.armed)
         self.assertIsNone(app._vision_pulse_job)
 
-    def test_live_pipeline_writes_once_after_delay(self):
+    @patch("giaodien.gui.main_window._load_saved_translation", return_value=None)
+    def test_changing_yolo_lighting_mode_stops_active_sending(self, _load_translation):
+        import tkinter as tk
+
+        try:
+            app = TeachPendant()
+        except tk.TclError as exc:
+            self.skipTest(f"Tk display unavailable: {exc}")
+        client = FakeClient()
+        app.plc = S7Robot()
+        app.plc._client = client
+        try:
+            app.withdraw()
+            app.camera_opened = True
+            app._open_sheet("transform")
+            sheet = app._sheets["transform"]
+            sheet.mode.set("live")
+            sheet._mode_changed()
+            zone = (0, 0, 216)
+            app.last_render = {"zone": zone, "work_w": 480, "mode": "standard",
+                               "src_size": (1280, 720), "detector": "yolo"}
+            self.assertFalse(app.enhance_lighting.get())
+            app._vision_config = app._vision_configuration()
+            app.vision_gate.arm()
+
+            app.enhance_lighting.set(True)
+            app._process_vision_frame([], zone)
+
+            self.assertFalse(app.vision_gate.armed)
+            self.assertEqual(client.writes, [])
+        finally:
+            app.camera_opened = False
+            app.destroy()
+
+    def test_detected_box_touching_zone_cannot_clear_or_trigger_gate(self):
+        zone = (100, 100, 100)
+        box = SimpleNamespace(corners=np.array([[60, 140], [100, 140], [100, 160], [60, 160]]))
+        gate = VisionGate()
+        gate.arm()
+        app = SimpleNamespace(
+            use_yolo=SimpleNamespace(get=lambda: True), detector_used="yolo",
+            _detect_boxes=lambda work: [box], vision_gate=gate,
+            plc=SimpleNamespace(connected=True), _vision_config=(),
+            _vision_configuration=lambda: (), _show_vision_status=lambda: None,
+            _send_vision=lambda sample: self.fail("A box on the boundary must not be sent"),
+        )
+        boxes = TeachPendant._detect_in_zone(app, np.zeros((300, 300, 3), dtype=np.uint8), zone)
+        with patch("giaodien.gui.main_window.time.monotonic", side_effect=[i * 0.5 for i in range(53)]):
+            for _ in range(25):
+                TeachPendant._process_vision_frame(app, boxes, zone)
+            self.assertEqual(gate.state, "wait_empty")
+            for _ in range(3):
+                TeachPendant._process_vision_frame(app, [], zone)
+            self.assertEqual(gate.state, "wait_object")
+            for _ in range(25):
+                TeachPendant._process_vision_frame(app, boxes, zone)
+        self.assertEqual(gate.state, "wait_object")
+        self.assertEqual(gate.count, 0)
+
+    @patch("giaodien.gui.main_window._load_saved_translation", return_value=None)
+    def test_live_pipeline_writes_once_after_delay(self, _load_translation):
         import tkinter as tk
 
         try:
@@ -201,7 +261,7 @@ class VisionPlcTests(unittest.TestCase):
             app.vision_gate.arm()
             box = SimpleNamespace(angle=30, corners=np.array([[80, 80], [120, 80], [120, 120], [80, 120]]))
             times = iter([0, 0.5, 1] + [1.5 + i * 0.5 for i in range(21)] + [12, 12.5, 13])
-            with patch("src.gui.main_window.time.monotonic", side_effect=lambda: next(times)):
+            with patch("giaodien.gui.main_window.time.monotonic", side_effect=lambda: next(times)):
                 for _ in range(3):
                     app._process_vision_frame([], zone)
                 for _ in range(24):
