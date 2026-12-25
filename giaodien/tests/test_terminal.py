@@ -1,5 +1,6 @@
 import tkinter as tk
 import unittest
+from unittest.mock import patch
 
 from giaodien.gui.main_window import TeachPendant
 
@@ -42,6 +43,21 @@ class TerminalTests(unittest.TestCase):
         self.assertEqual(app.log_text.cget("state"), "disabled")
         app.log_scroll_button.invoke()
         self.assertEqual(app.log_scroll_button.cget("text"), initial_icon)
+
+    def test_copy_button_copies_entire_terminal_content(self):
+        app = self.app
+        app._log("Dòng đầu")
+        app._log("Dòng cuối")
+        content = app.log_text.get("1.0", "end-1c")
+
+        with patch.object(app, "clipboard_clear") as clear, \
+                patch.object(app, "clipboard_append") as append:
+            app.log_copy_button.invoke()
+
+        clear.assert_called_once_with()
+        append.assert_called_once_with(content)
+        self.assertEqual(app.log_hint.cget("text"), "Đã sao chép terminal")
+        self.assertEqual(app.log_copy_button.pack_info()["side"], "right")
 
 
 if __name__ == "__main__":

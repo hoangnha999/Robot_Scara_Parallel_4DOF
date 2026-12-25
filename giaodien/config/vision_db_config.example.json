@@ -1,0 +1,10 @@
+{
+  "db": 19,
+  "x_offset": 0,
+  "y_offset": 4,
+  "angle_offset": 8,
+  "trigger_byte": 12,
+  "trigger_bit": 0,
+  "conveyor_off_byte": null,
+  "conveyor_off_bit": null
+}

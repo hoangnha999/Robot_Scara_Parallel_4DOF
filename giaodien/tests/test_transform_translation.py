@@ -4,7 +4,11 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from giaodien.gui.main_window import TeachPendant, TransformSheet
+import numpy as np
+
+from giaodien.gui.main_window import FRAME_H, FRAME_W, TeachPendant, TransformSheet
+from giaodien.plc.s7_controller import DEFAULT_VISION_DB_CONFIG
+from vision.box_detector import Box
 
 
 class SavedTranslationTests(unittest.TestCase):
@@ -42,10 +46,12 @@ class SavedTranslationTests(unittest.TestCase):
         for variable, value in zip(sheet.manual_point, ("1", "2", "3")):
             variable.set(value)
         self.assertEqual([v.get() for v in sheet.result], ["10.25", "-31.00", "652.12", "1.00"])
+        self.assertEqual(sheet.xy_result.get(), "X = 10.25  Y = -31.00")
         sheet.mode.set("live")
         sheet._mode_changed()
         sheet.set_camera_point((1, 2, 3))
         self.assertEqual([v.get() for v in sheet.result], ["10.25", "-31.00", "652.12", "1.00"])
+        self.assertEqual(sheet.xy_result.get(), "X = 10.25  Y = -31.00")
 
         sheet.manual_translation[0].set("999")
         self.assertEqual(sheet.live_translation[0].get(), "12.25")
@@ -86,7 +92,83 @@ class SavedTranslationTests(unittest.TestCase):
         self.assertIn("disk error", sheet.saved_translation_status.get())
 
 
+class RobotPanelTests(unittest.TestCase):
+    def test_main_window_shows_camera_point_in_robot_coordinates(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "translation.json"
+            path.write_text('{"translation_mm": [100, 200, 300]}', encoding="utf-8")
+            with patch("giaodien.gui.main_window.TRANSLATION_FILE", path):
+                try:
+                    app = TeachPendant()
+                except tk.TclError as exc:
+                    self.skipTest(f"Tk display unavailable: {exc}")
+                try:
+                    app.withdraw()
+                    shown = lambda: [variable.get() for variable in app.robot_xy.values()]
+                    app.camera_point = (10, 20, 655)
+                    app._update_robot_panel()
+                    self.assertEqual(shown(), ["80.0", "190.0"])
+
+                    app._open_sheet("transform")
+                    app._sheets["transform"].live_translation[0].set("150")
+                    self.assertEqual(shown(), ["130.0", "190.0"])
+
+                    app._reset_display()
+                    self.assertEqual(shown(), ["-", "-"])
+                finally:
+                    app.destroy()
+
+
+class SnapshotTableTests(unittest.TestCase):
+    def test_captured_box_is_listed_with_robot_coordinates_and_opens_image(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            translation = root / "translation.json"
+            translation.write_text('{"translation_mm": [100, 200, 300]}', encoding="utf-8")
+            with patch.multiple("giaodien.gui.main_window", TRANSLATION_FILE=translation,
+                                SNAPSHOT_DIR=root, SNAPSHOT_DB=root / "snapshots.db"):
+                try:
+                    app = TeachPendant()
+                except tk.TclError as exc:
+                    self.skipTest(f"Tk display unavailable: {exc}")
+                try:
+                    app.withdraw()
+                    frame = np.zeros((FRAME_H, FRAME_W, 3), dtype=np.uint8)
+                    corners = np.array([[220, 170], [260, 170], [260, 190], [220, 190]])
+                    box = Box(FRAME_W / 2, FRAME_H / 2, 40, 20, 0.0, corners, conf=0.94)
+                    app.last_color = frame
+                    app.last_render = {
+                        "boxes": [box], "off_x": 0, "work_w": FRAME_W, "src_size": (FRAME_W, FRAME_H),
+                        "detector": "classic", "mode": "rgb", "annotated": frame,
+                    }
+                    snapshot_id, _ = app.capture_snapshot()
+
+                    app._open_sheet("snapshot")
+                    sheet = app._sheets["snapshot"]
+                    item, = sheet.table.get_children()
+                    self.assertEqual(sheet.table.set(item, "rx_mm"), "100.0")
+                    self.assertEqual(sheet.table.set(item, "ry_mm"), "200.0")
+                    self.assertEqual(sheet.table.set(item, "angle_calib"), "+180.0")
+                    self.assertEqual(sheet.table.set(item, "conf"), "0.94")
+                    self.assertEqual(sheet.table.item(item, "tags"), ("newest",))
+
+                    sheet.table.selection_set(item)
+                    sheet._view()
+                    self.assertTrue(sheet.viewer.title().startswith(f"Ảnh #{snapshot_id:04d}"))
+                    self.assertIsNotNone(sheet.viewer.photo)
+                finally:
+                    app.destroy()
+
+
 class SavedTranslationSafetyTests(unittest.TestCase):
+    def setUp(self):
+        self.vision_config_patch = patch(
+            "giaodien.gui.main_window._load_vision_db_config",
+            return_value=DEFAULT_VISION_DB_CONFIG,
+        )
+        self.vision_config_patch.start()
+        self.addCleanup(self.vision_config_patch.stop)
+
     def test_invalid_saved_values_block_db19_until_repaired(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "translation.json"

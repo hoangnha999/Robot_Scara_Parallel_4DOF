@@ -2,7 +2,7 @@
 
 DB phai tat Optimized block access. PLC phai bat PUT/GET.
 DB dieu khien: PC chi ghi vung lenh (tu byte 36); toa do thuc do PLC ghi.
-DB19 rieng: PC ghi X/Y/phi tai byte 0..11 va trigger tai DBX12.0.
+DB vision mac dinh: PC ghi X/Y/goc tai byte 0..11 va trigger tai DBX12.0.
 """
 
 from __future__ import annotations
@@ -88,6 +88,66 @@ def _put_int(buf: bytearray, offset: int, value: int) -> None:
 
 def _bit(buf: bytes, byte_index: int, bit: int) -> bool:
     return bool(buf[byte_index] & (1 << bit))
+
+
+@dataclass(frozen=True)
+class VisionDbConfig:
+    db: int = 19
+    x_offset: int = 0
+    y_offset: int = 4
+    angle_offset: int = 8
+    trigger_byte: int = 12
+    trigger_bit: int = 0
+    conveyor_off_byte: int | None = None
+    conveyor_off_bit: int | None = None
+
+    def __post_init__(self) -> None:
+        if isinstance(self.db, bool) or not isinstance(self.db, int) or not 1 <= self.db <= 65535:
+            raise ValueError("Số DB vision phải là số nguyên từ 1 đến 65535.")
+        offsets = (self.x_offset, self.y_offset, self.angle_offset)
+        if any(isinstance(offset, bool) or not isinstance(offset, int) or not 0 <= offset <= 65532
+               for offset in offsets):
+            raise ValueError("Offset REAL phải là số nguyên từ 0 đến 65532.")
+        if (isinstance(self.trigger_byte, bool) or not isinstance(self.trigger_byte, int)
+                or not 0 <= self.trigger_byte <= 65535):
+            raise ValueError("Byte trigger phải là số nguyên từ 0 đến 65535.")
+        if (isinstance(self.trigger_bit, bool) or not isinstance(self.trigger_bit, int)
+                or not 0 <= self.trigger_bit <= 7):
+            raise ValueError("Bit trigger phải là số nguyên từ 0 đến 7.")
+        if (self.conveyor_off_byte is None) != (self.conveyor_off_bit is None):
+            raise ValueError("Cần nhập cả byte và bit cho tín hiệu off băng tải.")
+        if self.conveyor_off_byte is not None:
+            if (isinstance(self.conveyor_off_byte, bool) or not isinstance(self.conveyor_off_byte, int)
+                    or not 0 <= self.conveyor_off_byte <= 65535):
+                raise ValueError("Byte off băng tải phải là số nguyên từ 0 đến 65535.")
+            if (isinstance(self.conveyor_off_bit, bool) or not isinstance(self.conveyor_off_bit, int)
+                    or not 0 <= self.conveyor_off_bit <= 7):
+                raise ValueError("Bit off băng tải phải là số nguyên từ 0 đến 7.")
+        occupied = set()
+        for offset in offsets:
+            current = set(range(offset, offset + 4))
+            if occupied & current:
+                raise ValueError("Các offset REAL không được chồng lấn.")
+            occupied.update(current)
+        if self.trigger_byte in occupied:
+            raise ValueError("Byte trigger không được chồng lấn với vùng REAL.")
+        if self.conveyor_off_byte is not None:
+            if self.conveyor_off_byte in occupied:
+                raise ValueError("Byte off băng tải không được chồng lấn với vùng REAL.")
+            if (self.conveyor_off_byte == self.trigger_byte
+                    and self.conveyor_off_bit == self.trigger_bit):
+                raise ValueError("Bit off băng tải phải khác bit trigger.")
+
+    @property
+    def real_offsets(self) -> tuple[int, int, int]:
+        return self.x_offset, self.y_offset, self.angle_offset
+
+    @property
+    def has_conveyor_off(self) -> bool:
+        return self.conveyor_off_byte is not None
+
+
+DEFAULT_VISION_DB_CONFIG = VisionDbConfig()
 
 
 @dataclass
@@ -240,35 +300,65 @@ class S7Robot:
         except Exception as exc:
             raise RuntimeError(f"Khong ghi duoc DB{db}: {exc}") from exc
 
-    def write_vision_pose(self, x: float, y: float, phi: float) -> None:
-        if not all(math.isfinite(value) for value in (x, y, phi)) or not -180 <= phi <= 180:
-            raise ValueError("Tọa độ hoặc góc phi không hợp lệ.")
+    def write_vision_pose(
+        self, x: float, y: float, angle: float,
+        config: VisionDbConfig = DEFAULT_VISION_DB_CONFIG,
+    ) -> None:
+        values = (x, y, angle)
+        if not all(math.isfinite(value) for value in values) or not -180 <= angle <= 180:
+            raise ValueError("Tọa độ hoặc góc lệch không hợp lệ.")
         try:
-            payload = bytearray(struct.pack(">fff", x, y, phi))
+            payloads = tuple(struct.pack(">f", value) for value in values)
         except (OverflowError, struct.error) as exc:
-            raise ValueError("Tọa độ vượt phạm vi REAL của PLC.") from exc
+            raise ValueError("Giá trị vượt phạm vi REAL của PLC.") from exc
         client = self._require()
-        try:
-            client.db_write(19, 0, payload)
-        except Exception as exc:
-            raise RuntimeError(f"Không ghi được DB19.DBD0/4/8: {exc}") from exc
+        for offset, payload in zip(config.real_offsets, payloads):
+            try:
+                client.db_write(config.db, offset, payload)
+            except Exception as exc:
+                raise RuntimeError(f"Không ghi được DB{config.db}.DBD{offset}: {exc}") from exc
 
-    def read_vision_trigger(self) -> bool:
-        client = self._require()
-        try:
-            data = client.db_read(19, 12, 1)
-            return bool(data[0] & 1)
-        except Exception as exc:
-            raise RuntimeError(f"Không đọc được DB19.DBX12.0: {exc}") from exc
+    def read_vision_trigger(self, config: VisionDbConfig = DEFAULT_VISION_DB_CONFIG) -> bool:
+        return self._read_db_bit(config.db, config.trigger_byte, config.trigger_bit)
 
-    def set_vision_trigger(self, value: bool) -> None:
+    def set_vision_trigger(
+        self, value: bool, config: VisionDbConfig = DEFAULT_VISION_DB_CONFIG,
+    ) -> None:
+        self._set_db_bit(config.db, config.trigger_byte, config.trigger_bit, value)
+
+    def read_conveyor_off(self, config: VisionDbConfig) -> bool:
+        byte, bit = self._conveyor_off_address(config)
+        return self._read_db_bit(config.db, byte, bit)
+
+    def set_conveyor_off(self, value: bool, config: VisionDbConfig) -> None:
+        byte, bit = self._conveyor_off_address(config)
+        self._set_db_bit(config.db, byte, bit, value)
+
+    @staticmethod
+    def _conveyor_off_address(config: VisionDbConfig) -> tuple[int, int]:
+        byte = config.conveyor_off_byte
+        bit = config.conveyor_off_bit
+        if byte is None or bit is None:
+            raise ValueError("Chưa cấu hình địa chỉ bit off băng tải.")
+        return byte, bit
+
+    def _read_db_bit(self, db: int, byte: int, bit: int) -> bool:
         client = self._require()
         try:
-            data = bytearray(client.db_read(19, 12, 1))
-            data[0] = (data[0] | 1) if value else (data[0] & 0xFE)
-            client.db_write(19, 12, data)
+            data = client.db_read(db, byte, 1)
+            return bool(data[0] & (1 << bit))
         except Exception as exc:
-            raise RuntimeError(f"Không ghi được DB19.DBX12.0: {exc}") from exc
+            raise RuntimeError(f"Không đọc được DB{db}.DBX{byte}.{bit}: {exc}") from exc
+
+    def _set_db_bit(self, db: int, byte: int, bit: int, value: bool) -> None:
+        client = self._require()
+        try:
+            data = bytearray(client.db_read(db, byte, 1))
+            mask = 1 << bit
+            data[0] = (data[0] | mask) if value else (data[0] & ~mask & 0xFF)
+            client.db_write(db, byte, data)
+        except Exception as exc:
+            raise RuntimeError(f"Không ghi được DB{db}.DBX{byte}.{bit}: {exc}") from exc
 
     def set_run_button(self, db: int, bit: int, value: bool) -> None:
         """Ghi bit Start/Stop (DBX0.0 / DBX0.1). Byte 0 chi PC ghi nen ghi ca byte."""

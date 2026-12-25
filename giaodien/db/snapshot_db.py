@@ -45,7 +45,8 @@ CREATE TABLE IF NOT EXISTS detections (
     conf        REAL,                       -- độ tin cậy YOLO (NULL nếu xử lý ảnh truyền thống)
     x_mm        REAL, y_mm REAL, z_mm REAL, -- hệ camera, NULL nếu không có depth
     w_mm        REAL, h_mm REAL,
-    corners     TEXT                        -- JSON [[x,y],...] 4 đỉnh
+    corners     TEXT,                       -- JSON [[x,y],...] 4 đỉnh
+    rx_mm       REAL, ry_mm REAL            -- hệ robot (C = A × B) lúc chụp, NULL nếu không tính được
 );
 CREATE INDEX IF NOT EXISTS idx_detections_snapshot ON detections(snapshot_id);
 CREATE INDEX IF NOT EXISTS idx_snapshots_taken_at ON snapshots(taken_at);
@@ -59,7 +60,7 @@ SNAPSHOT_COLUMNS = (
 )
 DETECTION_COLUMNS = (
     "cx_px", "cy_px", "w_px", "h_px", "angle_deg", "conf",
-    "x_mm", "y_mm", "z_mm", "w_mm", "h_mm",
+    "x_mm", "y_mm", "z_mm", "w_mm", "h_mm", "rx_mm", "ry_mm",
 )
 
 
@@ -70,6 +71,10 @@ class SnapshotDB:
         conn = self._connect()
         try:
             conn.executescript(SCHEMA)
+            existing = {row["name"] for row in conn.execute("PRAGMA table_info(detections)")}
+            for column in ("rx_mm", "ry_mm"):  # CSDL tạo bởi phiên bản cũ
+                if column not in existing:
+                    conn.execute(f"ALTER TABLE detections ADD COLUMN {column} REAL")
         finally:
             conn.close()
 
@@ -105,11 +110,15 @@ class SnapshotDB:
             conn.close()
         return snapshot_id
 
-    def list_snapshots(self) -> list[sqlite3.Row]:
+    def list_rows(self) -> list[sqlite3.Row]:
+        """Mỗi hộp một dòng (ảnh không có hộp vẫn có một dòng), ảnh mới nhất trước."""
         conn = self._connect()
         try:
             return conn.execute(
-                "SELECT id, taken_at, source, detector, num_boxes, note FROM snapshots ORDER BY id DESC"
+                "SELECT s.id, s.taken_at, s.source, s.note, d.idx, d.angle_deg, d.conf, "
+                "d.x_mm, d.y_mm, d.z_mm, d.w_mm, d.h_mm, d.rx_mm, d.ry_mm "
+                "FROM snapshots s LEFT JOIN detections d ON d.snapshot_id = s.id "
+                "ORDER BY s.taken_at DESC, s.id DESC, d.idx"
             ).fetchall()
         finally:
             conn.close()

@@ -43,7 +43,7 @@ Trong giao diện:
 
 1. Chọn nguồn camera và mở camera, hoặc chọn **Mở ảnh test** để thử với ảnh có sẵn.
 2. Bật **Dùng YOLO** để nhận diện `fomex` bằng model OBB `vision\models\best.pt`; bỏ chọn để dùng xử lý ảnh truyền thống.
-3. Nếu dùng PLC, nhập IP, rack, slot và DB tương ứng rồi bấm kết nối.
+3. Nếu dùng PLC, mở **☰ → Kết nối phần cứng (PLC + camera)**, nhập IP, rack, slot và DB tương ứng rồi bấm kết nối.
 
 Khi YOLO khởi động lần đầu, giao diện hiển thị khung hình trước và báo đang khởi động; chưa nhận diện hoặc cho phép gửi DB19 đến khi YOLO sẵn sàng. Thời gian mở camera và đọc khung đầu vẫn phụ thuộc thiết bị.
 
@@ -51,13 +51,17 @@ Trong Terminal, biểu tượng **⏸/▶** dừng hoặc tiếp tục tự cu�
 
 Giao diện mặc định hiển thị toàn bộ ảnh màu theo tỉ lệ camera; dùng **Đổi khung RGB/Depth** để chuyển giữa ảnh màu và depth. Dữ liệu depth vẫn được dùng để đo khi đang xem ảnh màu, nhưng không có số đo depth ở phần ảnh màu nằm ngoài vùng depth. Cần hiệu chuẩn sự tương ứng RGB/depth trước khi dùng số đo thực tế.
 
-Khung tọa độ hiển thị kích thước RGB gốc và RGB xử lý theo pixel (rộng × cao). Các tọa độ pixel của vật dùng hệ tọa độ ảnh xử lý.
+Khung tọa độ camera hiển thị số Fomex đã dừng băng tải và lấy đủ 5 mẫu ổn định (tối đa 20 tấm); kích thước RGB gốc và RGB xử lý không còn hiển thị tại đây. Các tọa độ pixel của vật dùng hệ tọa độ ảnh xử lý.
 
 Khi bật vùng canh chỉnh và YOLO, model nhận toàn bộ ảnh để giữ bối cảnh; giao diện chỉ giữ các vật chạm hoặc nằm trong vùng. Vật chạm biên không đủ điều kiện gửi DB19.
+
+Khung **Tọa độ robot C = A × B** trên màn hình chính hiển thị X, Y (mm) của hộp đang thấy, với A là ma trận camera realtime. Khung hiện `-` khi không thấy hộp hoặc ma trận không hợp lệ.
 
 Trong **Ma trận camera → robot**, nhập a, b, c và bấm **Lưu** để áp dụng cho cả nhập tay và camera realtime; giá trị được giữ khi mở lại ứng dụng. Sửa trực tiếp cột cuối của ma trận chỉ thay đổi chế độ hiện tại và không tự lưu. Khi lưu, DB19 sẽ dừng để kiểm tra lại.
 
 Tùy chọn **CLAHE (YOLO)** cân bằng tương phản cục bộ trên ảnh đầu vào YOLO và mặc định tắt. Đây là chế độ thử nghiệm: có thể cải thiện hoặc làm giảm độ chính xác tùy ánh sáng và dữ liệu model; cần so sánh với ảnh thật trước khi sử dụng. Việc này không thay đổi ảnh gốc hoặc tọa độ hình học. Không có thuật toán đảm bảo nhận diện chính xác trong mọi điều kiện sáng. Nếu đổi tùy chọn khi đang gửi DB19, chức năng gửi sẽ dừng để kiểm tra lại.
+
+**☰ → Ảnh chụp (lưu và xem)** hiển thị bảng các lần chụp, mỗi hộp một dòng: thời gian, conf YOLO, tọa độ robot, tọa độ camera, góc và kích thước. Lần chụp mới nhất nằm trên cùng và được tô màu cam. Nháy đúp (hoặc Enter) vào một dòng để xem ảnh. Tọa độ robot được lưu theo ma trận A tại lúc chụp; ảnh chụp từ phiên bản cũ hiện `-`.
 
 Mã dự án nằm trong hai thư mục chính: `giaodien` (giao diện, PLC, cấu hình, ảnh chụp và kiểm thử) và `vision` (camera, xử lý ảnh và model). Các lệnh cài đặt và chạy vẫn ở gốc dự án.
 
@@ -79,7 +83,7 @@ $env:OPENNI2_REDIST = "C:\duong-dan\OpenNI2\Redist"
 .\.venv\Scripts\python.exe run.py
 ```
 
-Chức năng gửi DB19 phải được chủ động bật trong giao diện. DB19 dùng `DBD0` cho X, `DBD4` cho Y, `DBD8` cho góc và `DBX12.0` cho trigger. PLC phải bắt cạnh lên và xử lý trigger; chương trình không có xác nhận hàng đợi từ PLC.
+Chức năng gửi DB19 phải được chủ động bật trong **☰ → Kết nối phần cứng (PLC + camera)**, nơi cũng có nút dừng, đặt lại bộ đếm và trạng thái gửi. Đóng cửa sổ này không dừng việc gửi. DB19 dùng `DBD0` cho X, `DBD4` cho Y, `DBD8` cho góc và `DBX12.0` cho trigger. PLC phải bắt cạnh lên và xử lý trigger; chương trình không có xác nhận hàng đợi từ PLC.
 
 **An toàn:** Model mới cần được kiểm tra với vật thật trước khi dùng cho robot; góc được tính theo cạnh dài của khung xoay. Trước khi điều khiển robot hoặc bật gửi DB19, kiểm tra hiệu chuẩn, cấu hình PLC, hàng đợi và liên động an toàn. Tọa độ X/Y sử dụng Z giả định **655 mm**, không phải Z đo thực. PLC cần tự xử lý watchdog, giới hạn vùng làm việc và bit trigger; không dựa vào Python làm liên động an toàn.
 

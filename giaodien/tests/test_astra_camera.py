@@ -625,11 +625,13 @@ class ZoneTests(unittest.TestCase):
                     frame[:, :width // 8] = 40
                     frame[:, -width // 8:] = 200
                     app._render_frame(frame, None)
-                    self.assertEqual((app.camera_photo.width(), app.camera_photo.height()), (width, height))
+                    preview_size = (640, 360) if (width, height) == (1280, 720) else (480, 360)
+                    self.assertEqual((app.camera_photo.width(), app.camera_photo.height()), preview_size)
                     self.assertEqual(app.last_color.shape[:2], (360, 360 * width // height))
+                    self.assertEqual(app.last_render["annotated"].shape[:2], (height, width))
                     self.assertEqual(int(app.last_color[180, 0, 0]), 40)
                     self.assertEqual(int(app.last_color[180, -1, 0]), 200)
-                    self.assertEqual(app.color_res.get(), f"{width}×{height} → {width}×{height}")
+                    self.assertEqual(app.color_res.get(), f"{width}×{height} → {preview_size[0]}×{preview_size[1]}")
                     self.assertEqual(app.rgb_source_size.get(), f"{width}×{height}")
                     self.assertEqual(app.rgb_work_size.get(), f"{360 * width // height}×360")
 
@@ -678,6 +680,8 @@ class ZoneTests(unittest.TestCase):
                 app._render_frame(frame, depth)
                 self.assertEqual(app.color_panel.winfo_manager(), "")
                 self.assertEqual(app.depth_panel.winfo_manager(), "pack")
+                self.assertEqual((app.depth_photo.width(), app.depth_photo.height()), (480, 360))
+                self.assertEqual(app.depth_res.get(), "640×480 → 480×360")
                 colorize.assert_called_once()
 
                 app._toggle_view()
@@ -713,7 +717,8 @@ class ZoneTests(unittest.TestCase):
             def event_at(x, y):
                 image_x = (app.camera_label.winfo_width() - app.camera_photo.width()) / 2
                 image_y = (app.camera_label.winfo_height() - app.camera_photo.height()) / 2
-                scale = app.last_render["scale"]
+                display_scale = app.camera_photo.width() / app.last_render["annotated"].shape[1]
+                scale = app.last_render["scale"] * display_scale
                 return SimpleNamespace(x=image_x + x * scale, y=image_y + y * scale)
 
             app._start_zone_drag(event_at(150, 90))
