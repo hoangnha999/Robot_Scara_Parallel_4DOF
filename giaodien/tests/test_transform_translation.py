@@ -93,7 +93,8 @@ class SavedTranslationTests(unittest.TestCase):
 
 
 class RobotPanelTests(unittest.TestCase):
-    def test_main_window_shows_camera_point_in_robot_coordinates(self):
+    @patch("giaodien.gui.main_window._load_camera_z_config", return_value=655.0)
+    def test_main_window_shows_camera_point_in_robot_coordinates(self, _load_camera_z_config):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "translation.json"
             path.write_text('{"translation_mm": [100, 200, 300]}', encoding="utf-8")
@@ -120,7 +121,8 @@ class RobotPanelTests(unittest.TestCase):
 
 
 class SnapshotTableTests(unittest.TestCase):
-    def test_captured_box_is_listed_with_robot_coordinates_and_opens_image(self):
+    @patch("giaodien.gui.main_window._load_camera_z_config", return_value=655.0)
+    def test_captured_box_is_listed_with_robot_coordinates_and_opens_image(self, _load_camera_z_config):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             translation = root / "translation.json"
@@ -162,6 +164,11 @@ class SnapshotTableTests(unittest.TestCase):
 
 class SavedTranslationSafetyTests(unittest.TestCase):
     def setUp(self):
+        self.camera_z_config_patch = patch(
+            "giaodien.gui.main_window._load_camera_z_config", return_value=655.0,
+        )
+        self.camera_z_config_patch.start()
+        self.addCleanup(self.camera_z_config_patch.stop)
         self.vision_config_patch = patch(
             "giaodien.gui.main_window._load_vision_db_config",
             return_value=DEFAULT_VISION_DB_CONFIG,

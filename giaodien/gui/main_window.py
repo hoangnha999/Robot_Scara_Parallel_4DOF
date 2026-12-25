@@ -35,10 +35,9 @@ from vision.yolo_detector import YoloBoxDetector
 FRAME_W = 480
 FRAME_H = 360
 DEPTH_ESTIMATE_MIN_MM = 500
-CONVEYOR_DEPTH_MM = 655
-FIXED_COORDINATE_Z_MM = 655
+DEFAULT_CAMERA_Z_MM = 655.0
 BOX_KEYS = ("X", "Y", "Z", "W", "H", "angle", "angle_calib")
-BOX_LABELS = {"X": "X =", "Y": "Y =", "Z": "Z =", "W": "Rộng =", "H": "Cao =",
+BOX_LABELS = {"X": "X =", "Y": "Y =", "Z": "Z =", "W": "Dài =", "H": "Rộng =",
               "angle": "Góc lệch =", "angle_calib": "Góc sau calib ="}
 VIEWER_COLOR_SIZE = (800, 450)
 CAMERA_PREVIEW_SIZE = (640, 360)
@@ -48,12 +47,13 @@ SNAPSHOT_TABLE_COLUMNS = (
     ("rx_mm", "X robot (mm)", 95), ("ry_mm", "Y robot (mm)", 95),
     ("x_mm", "X cam (mm)", 85), ("y_mm", "Y cam (mm)", 85), ("z_mm", "Z cam (mm)", 85),
     ("angle", "Góc lệch", 70), ("angle_calib", "Góc calib", 70),
-    ("w_mm", "Rộng (mm)", 75), ("h_mm", "Cao (mm)", 75), ("source", "Nguồn", 60), ("note", "Ghi chú", 130),
+    ("w_mm", "Dài (mm)", 75), ("h_mm", "Rộng (mm)", 75), ("source", "Nguồn", 60), ("note", "Ghi chú", 130),
 )
 SNAPSHOT_DIR = Path(__file__).resolve().parents[1] / "Anh_chup"
 SNAPSHOT_DB = SNAPSHOT_DIR / "snapshots.db"
 TRANSLATION_FILE = Path(__file__).resolve().parents[1] / "config" / "camera_robot_translation.json"
 VISION_DB_CONFIG_FILE = Path(__file__).resolve().parents[1] / "config" / "vision_db_config.json"
+CAMERA_Z_CONFIG_FILE = Path(__file__).resolve().parents[1] / "config" / "camera_z_config.json"
 # Phần xoay và a, b, c (mm) mặc định của ma trận A camera → robot.
 DEFAULT_ROTATION = (("0", "-1", "0"), ("-1", "0", "0"), ("0", "0", "-1"))
 DEFAULT_LIVE_TRANSLATION = ("60", "380", "560")
@@ -218,13 +218,20 @@ def _depth_text_at(depth: np.ndarray, x: int, y: int, z: float | None) -> str:
     return "tâm không có tín hiệu depth"
 
 
-def _height_text(z: float) -> str:
-    height = CONVEYOR_DEPTH_MM - z
+def _height_text(z: float, reference_z_mm: float = DEFAULT_CAMERA_Z_MM) -> str:
+    height = reference_z_mm - z
     if height < 0:
         return f"{height:.1f} mm (âm, kiểm tra mốc)"
     if z < DEPTH_MIN_MM:
         return f"{height:.1f} mm (depth dưới {DEPTH_MIN_MM} mm, không đảm bảo)"
     return f"{height:.1f} mm"
+
+
+def _camera_z_description(z_mm: float) -> str:
+    return (
+        f"Realtime dùng Z camera giả định {z_mm:g} mm, không phải depth thực. "
+        "Z này dùng cho tọa độ camera và kích thước vật."
+    )
 
 
 def _box_depth_position(box, off_x: int) -> tuple[int, int] | None:
@@ -261,6 +268,17 @@ class TeachPendant(tk.Tk):
         self.rgb_source_size = tk.StringVar(value="-")
         self.rgb_work_size = tk.StringVar(value="-")
         self.depth_res = tk.StringVar(value=f"{DEPTH_WIDTH}×{DEPTH_HEIGHT} → {FRAME_W}×{FRAME_H}")
+        try:
+            self.camera_z_mm = _load_camera_z_config()
+            self.camera_z_load_error = None
+        except ValueError as exc:
+            self.camera_z_mm = DEFAULT_CAMERA_Z_MM
+            self.camera_z_load_error = str(exc)
+        self.camera_z_input = tk.StringVar(value=f"{self.camera_z_mm:g}")
+        self.camera_z_config_status = tk.StringVar(
+            value="Lỗi cấu hình Z" if self.camera_z_load_error else "Đã tải" if CAMERA_Z_CONFIG_FILE.exists()
+            else "Mặc định"
+        )
 
         self.view_mode = tk.StringVar(value="rgb")
         self._last_color_view_mode = "rgb"
@@ -489,13 +507,6 @@ class TeachPendant(tk.Tk):
             menu.add_radiobutton(label=label, value=value, variable=self.view_mode, command=self._apply_view)
         menu_btn.configure(menu=menu)
 
-        depth_row = ttk.Frame(self, padding=(12, 8, 12, 6))
-        depth_row.pack(fill="x")
-        ttk.Label(depth_row, text="Depth thực tại tâm hộp:").pack(side="left")
-        ttk.Label(depth_row, textvariable=self.center_depth, style="Depth.TLabel").pack(side="left", padx=(8, 0))
-        ttk.Label(depth_row, text=f"Chiều cao ước tính (mốc {CONVEYOR_DEPTH_MM} mm):").pack(side="left", padx=(20, 0))
-        ttk.Label(depth_row, textvariable=self.object_height, style="Depth.TLabel").pack(side="left", padx=(8, 0))
-
         plc_outer = ttk.Frame(self, padding=(12, 4, 12, 12))
         plc_outer.pack(side="bottom", fill="x")
         plc_bar = ttk.LabelFrame(plc_outer, text=" Control ", style="Pose.TLabelframe", padding=(10, 6, 10, 8))
@@ -602,9 +613,11 @@ class TeachPendant(tk.Tk):
         )
         info_column = ttk.Frame(images)
         info_column.pack(side="left", padx=(0, 12), anchor="n")
-        box = ttk.LabelFrame(info_column, text=f" Tọa độ camera (Z giả định {FIXED_COORDINATE_Z_MM} mm) ",
-                             style="Pose.TLabelframe", padding=(12, 8, 12, 8))
-        box.pack(fill="x")
+        self.camera_coordinate_box = ttk.LabelFrame(
+            info_column, text=f" Tọa độ camera (Z giả định {self.camera_z_mm:g} mm) ",
+            style="Pose.TLabelframe", padding=(12, 8, 12, 8),
+        )
+        self.camera_coordinate_box.pack(fill="x")
         robot_box = ttk.LabelFrame(info_column, text=" Tọa độ robot C = A × B (mm) ",
                                    style="Pose.TLabelframe", padding=(12, 2, 12, 4))
         robot_box.pack(fill="x", pady=(4, 0))
@@ -612,17 +625,17 @@ class TeachPendant(tk.Tk):
         for row, (key, variable) in enumerate(self.robot_xy.items()):
             ttk.Label(robot_box, text=f"{key} =").grid(row=row, column=0, sticky="w")
             ttk.Label(robot_box, textvariable=variable, style="Depth.TLabel").grid(row=row, column=1, sticky="e")
-        ttk.Label(box, text="px", style="Muted.TLabel").grid(row=0, column=1, padx=(0, 12), sticky="e")
-        ttk.Label(box, text="mm", style="Muted.TLabel").grid(row=0, column=2, sticky="e")
+        ttk.Label(self.camera_coordinate_box, text="px", style="Muted.TLabel").grid(row=0, column=1, padx=(0, 12), sticky="e")
+        ttk.Label(self.camera_coordinate_box, text="mm", style="Muted.TLabel").grid(row=0, column=2, sticky="e")
         for row, key in enumerate(BOX_KEYS, start=1):
-            ttk.Label(box, text=BOX_LABELS[key], width=15).grid(row=row, column=0, sticky="w", pady=3)
-            ttk.Label(box, textvariable=self.box_px[key], style="Depth.TLabel").grid(row=row, column=1, padx=(0, 12), sticky="e")
-            ttk.Label(box, textvariable=self.box_mm[key], style="Depth.TLabel").grid(row=row, column=2, sticky="e")
+            ttk.Label(self.camera_coordinate_box, text=BOX_LABELS[key], width=15).grid(row=row, column=0, sticky="w", pady=3)
+            ttk.Label(self.camera_coordinate_box, textvariable=self.box_px[key], style="Depth.TLabel").grid(row=row, column=1, padx=(0, 12), sticky="e")
+            ttk.Label(self.camera_coordinate_box, textvariable=self.box_mm[key], style="Depth.TLabel").grid(row=row, column=2, sticky="e")
         count_row = len(BOX_KEYS) + 1
-        ttk.Label(box, text="Fomex xử lý thành công:", style="Muted.TLabel").grid(
+        ttk.Label(self.camera_coordinate_box, text="Fomex:", style="Muted.TLabel").grid(
             row=count_row, column=0, sticky="w", pady=3,
         )
-        ttk.Label(box, textvariable=self.vision_success_count, style="Depth.TLabel").grid(
+        ttk.Label(self.camera_coordinate_box, textvariable=self.vision_success_count, style="Depth.TLabel").grid(
             row=count_row, column=1, columnspan=2, sticky="w", pady=3,
         )
         host = ttk.Frame(images)
@@ -813,7 +826,7 @@ class TeachPendant(tk.Tk):
         self._plc_job = self.after(PLC_POLL_MS, self._poll_plc)
 
     def _update_box_panel(self, boxes, scale: float = 1.0, off_x: int = 0, work_w: int = FRAME_W) -> None:
-        """Hiển thị hộp lớn nhất; tọa độ dùng Z cố định, chiều cao và kích thước dùng depth thực.
+        """Hiển thị hộp lớn nhất; tọa độ và kích thước dùng Z cấu hình, chiều cao dùng depth thực.
 
         Tọa độ hộp tính trên khung làm việc (rộng work_w, cao FRAME_H); px hiển thị nhân với scale
         để khớp ảnh đang xem, off_x là lề khung làm việc không có depth.
@@ -849,19 +862,17 @@ class TeachPendant(tk.Tk):
             depth_x, depth_y = depth_position
             z = depth_at(self.last_depth, depth_x, depth_y, min_mm=DEPTH_ESTIMATE_MIN_MM)
             self.center_depth.set(_depth_text_at(self.last_depth, depth_x, depth_y, z))
-        x, y = pixel_to_mm(b.cx, b.cy, FIXED_COORDINATE_Z_MM, work_w, FRAME_H)
-        self.camera_point = (x, y, FIXED_COORDINATE_Z_MM)
+        camera_z_mm = self.camera_z_mm
+        x, y = pixel_to_mm(b.cx, b.cy, camera_z_mm, work_w, FRAME_H)
+        self.camera_point = (x, y, camera_z_mm)
         self.box_mm["X"].set(f"{x:.1f}")
         self.box_mm["Y"].set(f"{y:.1f}")
-        self.box_mm["Z"].set(f"{FIXED_COORDINATE_Z_MM:.0f}")
-        if z is None:
-            self.box_mm["W"].set("-")
-            self.box_mm["H"].set("-")
-            return
-        self.object_height.set(_height_text(z))
-        w, h = side_lengths_mm(b.corners, z, work_w, FRAME_H)
+        self.box_mm["Z"].set(f"{camera_z_mm:g}")
+        w, h = side_lengths_mm(b.corners, camera_z_mm, work_w, FRAME_H)
         self.box_mm["W"].set(f"{w:.1f}")
         self.box_mm["H"].set(f"{h:.1f}")
+        if z is not None:
+            self.object_height.set(_height_text(z, camera_z_mm))
 
     def _selected_camera_index(self) -> int:
         label = self.cam_source.get()
@@ -1054,24 +1065,17 @@ class TeachPendant(tk.Tk):
             self._snapshot_db = SnapshotDB(SNAPSHOT_DB)
         return self._snapshot_db
 
-    def _measure_box(self, b, off_x: int, work_w: int) -> dict:
-        """Lưu tọa độ với Z cố định; kích thước mm dùng depth thực nếu có."""
+    def _measure_box(self, b, work_w: int) -> dict:
+        """Tọa độ và kích thước mm của hộp, tính theo Z cấu hình."""
         pts = b.corners.astype(float)
         sides = sorted((float(np.hypot(*(pts[i + 1] - pts[i]))) for i in range(2)), reverse=True)
         det = {
             "cx_px": float(b.cx), "cy_px": float(b.cy), "w_px": sides[0], "h_px": sides[1],
             "angle_deg": float(b.angle), "conf": b.conf, "corners": b.corners.tolist(),
-            "x_mm": None, "y_mm": None, "z_mm": None, "w_mm": None, "h_mm": None,
         }
-        det["x_mm"], det["y_mm"] = pixel_to_mm(b.cx, b.cy, FIXED_COORDINATE_Z_MM, work_w, FRAME_H)
-        det["z_mm"] = float(FIXED_COORDINATE_Z_MM)
-        position = _box_depth_position(b, off_x)
-        if self.last_depth is None or position is None:
-            return det
-        z = depth_at(self.last_depth, position[0], position[1], min_mm=DEPTH_ESTIMATE_MIN_MM)
-        if z is None:
-            return det
-        det["w_mm"], det["h_mm"] = side_lengths_mm(b.corners, z, work_w, FRAME_H)
+        det["x_mm"], det["y_mm"] = pixel_to_mm(b.cx, b.cy, self.camera_z_mm, work_w, FRAME_H)
+        det["z_mm"] = float(self.camera_z_mm)
+        det["w_mm"], det["h_mm"] = side_lengths_mm(b.corners, self.camera_z_mm, work_w, FRAME_H)
         return det
 
     def snapshot_context(self) -> tuple[dict, list[dict], dict] | None:
@@ -1094,7 +1098,7 @@ class TeachPendant(tk.Tk):
             "plc_connected": int(self.plc.connected), "plc_ip": self.plc_ip.get().strip(),
             "plc_status": self.plc_status.get(), "run_status": self.run_status.get(),
         }
-        detections = [self._measure_box(b, render["off_x"], render["work_w"]) for b in render["boxes"]]
+        detections = [self._measure_box(b, render["work_w"]) for b in render["boxes"]]
         for det in detections:
             det["rx_mm"], det["ry_mm"] = self._robot_xy((det["x_mm"], det["y_mm"], det["z_mm"]))
         images = {"color": self.last_color, "annotated": render["annotated"], "depth": self.last_depth}
@@ -1177,6 +1181,12 @@ class TeachPendant(tk.Tk):
         self.detector_used = "classic"
         return detect_boxes(work)
 
+    def preload_yolo(self) -> None:
+        """Nạp model ở luồng nền ngay khi mở phần mềm để bật camera là nhận diện được."""
+        blank = np.zeros((FRAME_H, FRAME_H * 16 // 9, 3), dtype=np.uint8)
+        if not self._prepare_yolo(blank):
+            self.after(POLL_MS, self.preload_yolo)
+
     def _prepare_yolo(self, frame: np.ndarray) -> bool:
         if not self.use_yolo.get() or self._yolo_ready:
             return True
@@ -1201,7 +1211,7 @@ class TeachPendant(tk.Tk):
                 else:
                     future.set_result(None)
 
-            self._log("Đang khởi động YOLO; hình camera hiển thị trước, chưa nhận diện.")
+            self._log("Đang khởi động YOLO; chưa nhận diện cho đến khi báo sẵn sàng.")
             threading.Thread(target=warmup, name="yolo-warmup", daemon=True).start()
             return False
         if not self._yolo_warmup.done():
@@ -1230,6 +1240,8 @@ class TeachPendant(tk.Tk):
             self._static_job = self.after(POLL_MS, self._rerender_static)
 
     def _vision_configuration(self) -> tuple:
+        if self.camera_z_load_error:
+            raise ValueError(f"{self.camera_z_load_error} Kiểm tra và lưu lại Z chiều sâu.")
         if self.vision_db_config_load_error:
             raise ValueError(f"{self.vision_db_config_load_error} Kiểm tra và lưu lại địa chỉ DB vision.")
         if not self.camera_opened or self.last_render is None:
@@ -1244,7 +1256,7 @@ class TeachPendant(tk.Tk):
         if sheet.mode.get() != "live" or sheet.direction.get() != "forward":
             raise ValueError("Chọn Tính C = A × B và Camera realtime trong sheet ma trận.")
         matrix = tuple(tuple(value.get().strip() for value in row) for row in sheet.matrix)
-        _transform_point(matrix, (0, 0, FIXED_COORDINATE_Z_MM))
+        _transform_point(matrix, (0, 0, self.camera_z_mm))
         rotation = np.asarray(matrix, dtype=float)[:3, :3]
         if (not np.allclose(rotation.T @ rotation, np.eye(3), atol=0.001, rtol=0)
                 or not np.isclose(np.linalg.det(rotation), 1.0, atol=0.001, rtol=0)):
@@ -1253,7 +1265,7 @@ class TeachPendant(tk.Tk):
         return (matrix, render["zone"], render["work_w"], render["mode"], render["src_size"],
                 self._active_cam_index, render["detector"],
                 self.enhance_lighting.get() if render["detector"] == "yolo" else False,
-                self.vision_db_config)
+                self.camera_z_mm, self.vision_db_config)
 
     def _save_vision_db_config(self) -> None:
         self._stop_vision("Đã dừng gửi để lưu địa chỉ DB vision.")
@@ -1300,6 +1312,49 @@ class TeachPendant(tk.Tk):
         self._show_vision_status()
         self._log(self.vision_db_config_status.get())
 
+    def _save_camera_z_config(self) -> None:
+        try:
+            value = float(self.camera_z_input.get().strip())
+            if not math.isfinite(value) or value <= 0:
+                raise ValueError
+        except ValueError:
+            message = "Z chiều sâu phải là số hữu hạn lớn hơn 0 mm."
+            self.camera_z_config_status.set("Giá trị không hợp lệ")
+            self._log(f"Cấu hình Z camera: {message}")
+            messagebox.showerror("Z chiều sâu camera", message)
+            return
+
+        self._stop_vision("Đã dừng gửi vision để lưu Z chiều sâu.")
+        try:
+            _write_camera_z_config(value)
+        except (OSError, ValueError) as exc:
+            self.camera_z_config_status.set(f"Lỗi lưu: {exc}")
+            self._log(f"Không lưu được Z chiều sâu camera: {exc}")
+            messagebox.showerror("Z chiều sâu camera", f"Không lưu được cấu hình: {exc}")
+            return
+
+        self.camera_z_mm = value
+        self.camera_z_load_error = None
+        self.camera_z_input.set(f"{value:g}")
+        self.camera_z_config_status.set("Đã lưu")
+        self.camera_coordinate_box.configure(
+            text=f" Tọa độ camera (Z giả định {value:g} mm) ",
+        )
+        transform_sheet = self._sheets.get("transform")
+        if transform_sheet is not None and transform_sheet.winfo_exists():
+            transform_sheet.z_assumption_label.configure(
+                text=_camera_z_description(value),
+            )
+        if self.last_render is not None:
+            render = self.last_render
+            self._update_box_panel(
+                render["boxes"], render["scale"], render["off_x"], render["work_w"],
+            )
+            self._update_transform_sheet()
+            self._update_robot_panel()
+        self._show_vision_status()
+        self._log(f"Đã lưu Z chiều sâu camera={value:g} mm vào tệp cấu hình.")
+
     def _show_vision_status(self) -> None:
         self.vision_success_count.set(
             f"{self.vision_gate.count}/{self.vision_gate.MAX_SENDS}"
@@ -1342,7 +1397,7 @@ class TeachPendant(tk.Tk):
             "Đã kiểm tra liên động và giới hạn PLC, hàng đợi PLC trống, "
             "và PLC tự tạo xung Trigger 0,5 giây từ cạnh lên?\n\n"
             "Khi YOLO thấy tấm nằm gọn trong vùng, băng tải dừng tối đa 5 giây để lấy 5 mẫu ổn định. "
-            "Z camera được giả định 655 mm.",
+            f"Z camera được giả định {self.camera_z_mm:g} mm.",
         ):
             return
         self._vision_config = config
@@ -1874,6 +1929,8 @@ class TeachPendant(tk.Tk):
 
 
 class _Sheet(tk.Toplevel):
+    """Cửa sổ phụ có thanh cuộn; lớp con đặt widget vào self.content."""
+
     def __init__(self, app: TeachPendant, title: str, size: str) -> None:
         super().__init__(app)
         self.app = app
@@ -1881,6 +1938,50 @@ class _Sheet(tk.Toplevel):
         self.geometry(size)
         self.configure(bg=BG)
         self.transient(app)
+
+        self.grid_rowconfigure(0, weight=1)
+        self.grid_columnconfigure(0, weight=1)
+        self.scroll_canvas = tk.Canvas(self, bg=BG, highlightthickness=0)
+        self.scroll_canvas.grid(row=0, column=0, sticky="nsew")
+        vbar = ttk.Scrollbar(self, orient="vertical", command=self.scroll_canvas.yview)
+        vbar.grid(row=0, column=1, sticky="ns")
+        self._hbar = ttk.Scrollbar(self, orient="horizontal", command=self.scroll_canvas.xview)
+        self.scroll_canvas.configure(yscrollcommand=vbar.set, xscrollcommand=self._hbar.set)
+        # minsize của holder = kích thước canvas: nội dung giãn theo cửa sổ, lớn hơn thì cuộn.
+        self._holder = ttk.Frame(self.scroll_canvas)
+        self.scroll_canvas.create_window((0, 0), window=self._holder, anchor="nw")
+        self.content = ttk.Frame(self._holder)
+        self.content.grid(row=0, column=0, sticky="nsew")
+        self.scroll_canvas.bind("<Configure>", self._resize_content)
+        self._holder.bind("<Configure>", self._update_scroll_region)
+        self.bind("<MouseWheel>", self._scroll_sheet)
+
+    def _resize_content(self, event) -> None:
+        self._holder.grid_columnconfigure(0, minsize=event.width)
+        self._holder.grid_rowconfigure(0, minsize=event.height)
+        self._update_scroll_region()
+
+    def _update_scroll_region(self, _event=None) -> None:
+        width, height = self._holder.winfo_reqwidth(), self._holder.winfo_reqheight()
+        self.scroll_canvas.configure(scrollregion=(0, 0, width, height))
+        if width > self.scroll_canvas.winfo_width() > 1:
+            self._hbar.grid(row=1, column=0, sticky="ew")
+        else:
+            self._hbar.grid_remove()
+
+    def _scroll_sheet(self, event) -> None:
+        # Bảng và ô văn bản tự cuộn; không cuộn thêm cả cửa sổ.
+        if event.widget.winfo_class() not in ("Treeview", "Text"):
+            self.scroll_canvas.yview_scroll(-1 if event.delta > 0 else 1, "units")
+
+    def _fit_window(self) -> None:
+        """Mở cửa sổ vừa nội dung, không vượt quá màn hình."""
+        self.update_idletasks()
+        self.scroll_canvas.configure(
+            width=min(self.content.winfo_reqwidth(), self.winfo_screenwidth() - 60),
+            height=min(self.content.winfo_reqheight(), self.winfo_screenheight() - 120),
+        )
+        self.geometry("+20+20")
 
 
 def _transform_point(matrix_values, point_values, inverse: bool = False) -> np.ndarray:
@@ -1988,6 +2089,48 @@ def _write_vision_db_config(config: VisionDbConfig) -> None:
             temporary.unlink()
 
 
+def _load_camera_z_config() -> float:
+    try:
+        with CAMERA_Z_CONFIG_FILE.open("r", encoding="utf-8") as stream:
+            data = json.load(stream)
+    except FileNotFoundError:
+        return DEFAULT_CAMERA_Z_MM
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Không đọc được cấu hình Z chiều sâu: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError("Cấu hình Z chiều sâu phải là một đối tượng JSON.")
+    value = data.get("z_mm")
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError("Cấu hình Z chiều sâu phải có giá trị số z_mm.")
+    try:
+        z_mm = float(value)
+    except (OverflowError, ValueError) as exc:
+        raise ValueError("Giá trị Z chiều sâu vượt phạm vi số cho phép.") from exc
+    if not math.isfinite(z_mm) or z_mm <= 0:
+        raise ValueError("Z chiều sâu phải là số hữu hạn lớn hơn 0 mm.")
+    return z_mm
+
+
+def _write_camera_z_config(z_mm: float) -> None:
+    if (isinstance(z_mm, bool) or not isinstance(z_mm, (int, float))
+            or not math.isfinite(z_mm) or z_mm <= 0):
+        raise ValueError("Z chiều sâu phải là số hữu hạn lớn hơn 0 mm.")
+    z_mm = float(z_mm)
+    CAMERA_Z_CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=CAMERA_Z_CONFIG_FILE.parent,
+                prefix=".camera-z-", suffix=".tmp", delete=False) as stream:
+            temporary = Path(stream.name)
+            json.dump({"z_mm": z_mm}, stream, ensure_ascii=False, allow_nan=False, indent=2)
+            stream.write("\n")
+        os.replace(temporary, CAMERA_Z_CONFIG_FILE)
+    finally:
+        if temporary is not None and temporary.exists():
+            temporary.unlink()
+
+
 def _load_saved_translation() -> tuple[float, float, float] | None:
     try:
         with TRANSLATION_FILE.open("r", encoding="utf-8") as stream:
@@ -2027,7 +2170,7 @@ def _write_saved_translation(values: tuple[float, float, float]) -> None:
 
 class TransformSheet(_Sheet):
     def __init__(self, app: TeachPendant) -> None:
-        super().__init__(app, "Ma trận camera → robot", "940x520")
+        super().__init__(app, "Ma trận camera → robot", "")
         self.protocol("WM_DELETE_WINDOW", self.withdraw)
         self.mode = tk.StringVar(value="manual")
         self.direction = tk.StringVar(value="forward")
@@ -2064,7 +2207,7 @@ class TransformSheet(_Sheet):
         self.status = tk.StringVar()
         self.camera_point = app.camera_point if app.camera_opened else None
 
-        body = ttk.Frame(self, padding=16)
+        body = ttk.Frame(self.content, padding=16)
         body.pack(fill="both", expand=True)
         direction_bar = ttk.Frame(body)
         direction_bar.pack(anchor="w")
@@ -2130,15 +2273,19 @@ class TransformSheet(_Sheet):
         self.apply_translation = ttk.Button(body, text="Dùng a, b, c vừa tính", command=self._apply_translation,
                                             state="disabled")
         self.apply_translation.pack(anchor="w", pady=(6, 0))
-        ttk.Label(body, text=f"Realtime dùng Z camera giả định {FIXED_COORDINATE_Z_MM} mm, không phải depth thực. "
-                  "Chỉ gửi PLC khi chủ động bật gửi vision; cần hiệu chuẩn trước khi dùng với robot.",
-                  style="Muted.TLabel", wraplength=850).pack(anchor="w", pady=(8, 0))
+        self.z_assumption_label = ttk.Label(
+            body, text=_camera_z_description(getattr(app, "camera_z_mm", DEFAULT_CAMERA_Z_MM)) +
+            " Chỉ gửi PLC khi chủ động bật gửi vision; cần hiệu chuẩn trước khi dùng với robot.",
+            style="Muted.TLabel", wraplength=850,
+        )
+        self.z_assumption_label.pack(anchor="w", pady=(8, 0))
         for variable in ([item for row in self.matrix for item in row] + self.live_translation
                          + self.manual_point + self.robot_input):
             variable.trace_add("write", self._recalculate)
         for variable in self.saved_translation_input:
             variable.trace_add("write", self._saved_translation_edited)
         self.set_camera_point(self.camera_point)
+        self._fit_window()
 
     def _saved_translation_edited(self, *_args) -> None:
         if self.translation_load_error:
@@ -2267,11 +2414,15 @@ class TransformSheet(_Sheet):
 
 class HardwareSheet(_Sheet):
     def __init__(self, app: TeachPendant) -> None:
-        super().__init__(app, "Kết nối phần cứng", "560x810")
-        body = ttk.Frame(self, padding=16)
+        super().__init__(app, "Kết nối phần cứng", "")
+        body = ttk.Frame(self.content, padding=16)
         body.pack(fill="both", expand=True)
+        left = ttk.Frame(body)
+        left.pack(side="left", anchor="n")
+        right = ttk.Frame(body)
+        right.pack(side="left", anchor="n", padx=(14, 0))
 
-        plc_box = ttk.LabelFrame(body, text="PLC S7-1214", padding=12, style="Pose.TLabelframe")
+        plc_box = ttk.LabelFrame(left, text="PLC S7-1214", padding=12, style="Pose.TLabelframe")
         plc_box.pack(fill="x")
         form = ttk.Frame(plc_box)
         form.pack(fill="x")
@@ -2298,14 +2449,26 @@ class HardwareSheet(_Sheet):
                   justify="left").pack(anchor="w", pady=(6, 0))
         vision_count = ttk.Frame(plc_box)
         vision_count.pack(fill="x", pady=(6, 0))
-        ttk.Label(vision_count, text="Fomex đã lấy đủ thông số:").pack(side="left")
+        counter_row = ttk.Frame(vision_count)
+        counter_row.pack(fill="x")
+        ttk.Label(counter_row, text="Fomex đã lấy đủ thông số:").pack(side="left")
         ttk.Entry(
-            vision_count, textvariable=app.vision_success_count, width=7,
+            counter_row, textvariable=app.vision_success_count, width=7,
             state="readonly", justify="center",
         ).pack(side="left", padx=(8, 0))
+        z_config_row = ttk.Frame(vision_count)
+        z_config_row.pack(fill="x", pady=(4, 0))
+        ttk.Label(z_config_row, text="Z chiều sâu (mm):").pack(side="left")
+        ttk.Entry(z_config_row, textvariable=app.camera_z_input, width=8).pack(side="left", padx=(8, 0))
+        ttk.Button(z_config_row, text="Lưu Z", command=app._save_camera_z_config).pack(
+            side="left", padx=(4, 4),
+        )
+        ttk.Label(
+            z_config_row, textvariable=app.camera_z_config_status, style="Muted.TLabel",
+        ).pack(side="left")
 
-        address_box = ttk.LabelFrame(body, text="Địa chỉ DB vision (offset tính theo byte)", padding=10)
-        address_box.pack(fill="x", pady=(10, 0))
+        address_box = ttk.LabelFrame(right, text="Địa chỉ DB vision (offset tính theo byte)", padding=10)
+        address_box.pack(fill="x")
         ttk.Label(address_box, text="Số DB:").grid(row=0, column=0, sticky="w", pady=3)
         ttk.Entry(address_box, textvariable=app.vision_db_fields["db"], width=8).grid(
             row=0, column=1, sticky="w", padx=(5, 8), pady=3,
@@ -2377,7 +2540,7 @@ class HardwareSheet(_Sheet):
             row=save_row + 1, column=0, columnspan=6, sticky="w", pady=(4, 0),
         )
 
-        cam_box = ttk.LabelFrame(body, text="Camera Astra Pro", padding=12, style="Pose.TLabelframe")
+        cam_box = ttk.LabelFrame(right, text="Camera Astra Pro", padding=12, style="Pose.TLabelframe")
         cam_box.pack(fill="x", pady=(14, 0))
         cam_buttons = ttk.Frame(cam_box, padding=(0, 0, 0, 8))
         cam_buttons.pack(fill="x")
@@ -2387,6 +2550,7 @@ class HardwareSheet(_Sheet):
         ttk.Label(cam_box, textvariable=app.camera_status, style="Muted.TLabel").pack(anchor="w")
         self.cam_result = tk.StringVar(value="Chưa kiểm tra")
         ttk.Label(cam_box, textvariable=self.cam_result, wraplength=420, justify="left").pack(anchor="w", pady=(6, 0))
+        self._fit_window()
 
     def _create_vision_send_led(self, parent, key: str, row: int) -> None:
         lamp = tk.Canvas(parent, width=18, height=18, bg=BG, highlightthickness=0)
@@ -2481,7 +2645,7 @@ class SnapshotSheet(_Sheet):
     def __init__(self, app: TeachPendant) -> None:
         super().__init__(app, "Ảnh chụp (cơ sở dữ liệu)", "1280x560")
         self.viewer = None
-        top = ttk.Frame(self, padding=(12, 12, 12, 6))
+        top = ttk.Frame(self.content, padding=(12, 12, 12, 6))
         top.pack(fill="x")
         ttk.Button(top, text="Chụp và lưu", command=self._capture).pack(side="left")
         ttk.Label(top, text="Ghi chú:").pack(side="left", padx=(12, 4))
@@ -2490,7 +2654,7 @@ class SnapshotSheet(_Sheet):
         ttk.Button(top, text="Lưu ghi chú", command=self._save_note).pack(side="left", padx=(6, 0))
         ttk.Button(top, text="Xóa ảnh", command=self._delete).pack(side="left", padx=6)
         self.status = tk.StringVar(value=f"CSDL: {SNAPSHOT_DB}")
-        ttk.Label(self, textvariable=self.status, style="Muted.TLabel").pack(anchor="w", padx=12)
+        ttk.Label(self.content, textvariable=self.status, style="Muted.TLabel").pack(anchor="w", padx=12)
 
         style = ttk.Style(self)
         style.configure("Snapshot.Treeview", background=PANEL, fieldbackground=PANEL, foreground=TEXT,
@@ -2499,8 +2663,10 @@ class SnapshotSheet(_Sheet):
                         font=("Segoe UI", 9, "bold"))
         style.map("Snapshot.Treeview", background=[("selected", ACCENT)], foreground=[("selected", PANEL)])
 
-        body = ttk.Frame(self, padding=(12, 6, 12, 12))
+        # Kích thước cố định để bảng cuộn bằng thanh riêng, không đẩy cửa sổ rộng theo tổng các cột.
+        body = ttk.Frame(self.content, padding=(12, 6, 12, 12), width=640, height=300)
         body.pack(fill="both", expand=True)
+        body.grid_propagate(False)
         body.grid_rowconfigure(0, weight=1)
         body.grid_columnconfigure(0, weight=1)
         self.table = ttk.Treeview(body, columns=[key for key, _, _ in SNAPSHOT_TABLE_COLUMNS],
@@ -2613,7 +2779,7 @@ class SnapshotSheet(_Sheet):
             f"Nhận diện: {'YOLO' if snap['detector'] == 'yolo' else 'xử lý ảnh truyền thống'}"
             + (f" ({snap['model']}, conf ≥ {snap['conf_threshold']:.2f})" if snap["model"] else ""),
             f"Số hộp: {snap['num_boxes']} — {snap['center_depth'] or '-'}",
-            f"Ảnh mới: tọa độ dùng Z giả định {FIXED_COORDINATE_Z_MM} mm; ảnh cũ có thể dùng depth thực.",
+            "Ảnh mới: tọa độ và kích thước dùng Z cấu hình tại lúc chụp; ảnh cũ có thể dùng depth thực.",
             f"PLC: {'đã kết nối ' + (snap['plc_ip'] or '') if snap['plc_connected'] else 'chưa kết nối'}"
             f" — {snap['plc_status'] or '-'} — Start/Stop: {snap['run_status'] or '-'}",
             f"Ghi chú: {snap['note'] or '-'}",
@@ -2667,7 +2833,7 @@ class SnapshotViewer(_Sheet):
 
     def __init__(self, app: TeachPendant, snap, details: str) -> None:
         super().__init__(app, f"Ảnh #{snap['id']:04d} — {snap['taken_at'].replace('T', ' ')}", "")
-        body = ttk.Frame(self, padding=12)
+        body = ttk.Frame(self.content, padding=12)
         body.pack(fill="both", expand=True)
         ttk.Label(body, text="Ảnh đã nhận diện", style="Muted.TLabel").pack(anchor="w")
         name = snap["annotated_file"] or snap["color_file"]
@@ -2690,12 +2856,14 @@ class SnapshotViewer(_Sheet):
         scroll.configure(command=text.yview)
         text.insert("1.0", details)
         text.configure(state="disabled")
+        self._fit_window()
         self.bind("<Escape>", lambda _event: self.destroy())
         self.focus_set()
 
 
 def main() -> None:
     app = TeachPendant()
+    app.after(POLL_MS, app.preload_yolo)
     app.mainloop()
 
 

@@ -44,8 +44,9 @@ Trong giao diện:
 1. Chọn nguồn camera và mở camera, hoặc chọn **Mở ảnh test** để thử với ảnh có sẵn.
 2. Bật **Dùng YOLO** để nhận diện `fomex` bằng model OBB `vision\models\best.pt`; bỏ chọn để dùng xử lý ảnh truyền thống.
 3. Nếu dùng PLC, mở **☰ → Kết nối phần cứng (PLC + camera)**, nhập IP, rack, slot và DB tương ứng rồi bấm kết nối.
+4. Nhập **Z chiều sâu (mm)** ngay dưới bộ đếm Fomex trong cửa sổ phần cứng rồi bấm **Lưu Z**. Giá trị được lưu ở `giaodien/config/camera_z_config.json`, dùng làm Z camera giả định để tính tọa độ và chiều dài, chiều rộng của vật; mặc định là 655 mm. Để kích thước đúng, Z phải là khoảng cách từ camera đến mặt trên của vật; nên đối chiếu với thước.
 
-Khi YOLO khởi động lần đầu, giao diện hiển thị khung hình trước và báo đang khởi động; chưa nhận diện hoặc cho phép gửi DB19 đến khi YOLO sẵn sàng. Thời gian mở camera và đọc khung đầu vẫn phụ thuộc thiết bị.
+Model YOLO được nạp và chạy thử ở luồng nền ngay khi mở phần mềm; chờ log **YOLO đã sẵn sàng** rồi mở camera là nhận diện được ngay. Nếu mở camera sớm hơn, giao diện hiển thị khung hình trước và báo đang khởi động; chưa nhận diện hoặc cho phép gửi DB19 đến khi YOLO sẵn sàng. Thời gian mở camera và đọc khung đầu vẫn phụ thuộc thiết bị.
 
 Trong Terminal, biểu tượng **⏸/▶** dừng hoặc tiếp tục tự cuộn nhưng vẫn ghi thông báo; **🗑** chỉ xóa nội dung đang hiển thị.
 
@@ -85,7 +86,7 @@ $env:OPENNI2_REDIST = "C:\duong-dan\OpenNI2\Redist"
 
 Chức năng gửi DB19 phải được chủ động bật trong **☰ → Kết nối phần cứng (PLC + camera)**, nơi cũng có nút dừng, đặt lại bộ đếm và trạng thái gửi. Đóng cửa sổ này không dừng việc gửi. DB19 dùng `DBD0` cho X, `DBD4` cho Y, `DBD8` cho góc và `DBX12.0` cho trigger. PLC phải bắt cạnh lên và xử lý trigger; chương trình không có xác nhận hàng đợi từ PLC.
 
-**An toàn:** Model mới cần được kiểm tra với vật thật trước khi dùng cho robot; góc được tính theo cạnh dài của khung xoay. Trước khi điều khiển robot hoặc bật gửi DB19, kiểm tra hiệu chuẩn, cấu hình PLC, hàng đợi và liên động an toàn. Tọa độ X/Y sử dụng Z giả định **655 mm**, không phải Z đo thực. PLC cần tự xử lý watchdog, giới hạn vùng làm việc và bit trigger; không dựa vào Python làm liên động an toàn.
+**An toàn:** Model mới cần được kiểm tra với vật thật trước khi dùng cho robot; góc được tính theo cạnh dài của khung xoay. Trước khi điều khiển robot hoặc bật gửi DB19, kiểm tra hiệu chuẩn, cấu hình PLC, hàng đợi và liên động an toàn. Tọa độ X/Y sử dụng Z giả định theo cấu hình, không phải Z đo thực. PLC cần tự xử lý watchdog, giới hạn vùng làm việc và bit trigger; không dựa vào Python làm liên động an toàn.
 
 ## 6. GPU NVIDIA (tùy chọn)
 

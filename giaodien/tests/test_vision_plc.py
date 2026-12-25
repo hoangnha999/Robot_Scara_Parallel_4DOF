@@ -16,6 +16,19 @@ from giaodien.plc.s7_controller import DEFAULT_VISION_DB_CONFIG, S7Robot, Vision
 from giaodien.plc.vision_gate import VisionGate
 
 
+_camera_z_config_patch = patch(
+    "giaodien.gui.main_window._load_camera_z_config", return_value=655.0,
+)
+
+
+def setUpModule():
+    _camera_z_config_patch.start()
+
+
+def tearDownModule():
+    _camera_z_config_patch.stop()
+
+
 class FakeClient:
     def __init__(self, db=19):
         self.db = db
@@ -552,7 +565,7 @@ class VisionPlcTests(unittest.TestCase):
             collect_labels(app)
             count_label = next(
                 (label for label in labels
-                 if label.cget("text") == "Fomex xử lý thành công:"),
+                 if label.cget("text") == "Fomex:"),
                 None,
             )
             self.assertIsNotNone(count_label)

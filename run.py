@@ -91,6 +91,7 @@ def main():
         app = TeachPendant()
         if warning:
             app._log(warning)
+        app.after(100, app.preload_yolo)
         app.mainloop()
 
 

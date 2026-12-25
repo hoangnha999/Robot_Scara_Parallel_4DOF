@@ -8,7 +8,8 @@ from giaodien.gui.main_window import TeachPendant
 class TerminalTests(unittest.TestCase):
     def setUp(self):
         try:
-            self.app = TeachPendant()
+            with patch("giaodien.gui.main_window._load_camera_z_config", return_value=655.0):
+                self.app = TeachPendant()
         except tk.TclError as exc:
             self.skipTest(f"Tk display unavailable: {exc}")
         self.app.withdraw()

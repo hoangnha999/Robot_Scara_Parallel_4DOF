@@ -23,6 +23,19 @@ from giaodien.gui.main_window import (
 )
 
 
+_camera_z_config_patch = patch(
+    "giaodien.gui.main_window._load_camera_z_config", return_value=655.0,
+)
+
+
+def setUpModule():
+    _camera_z_config_patch.start()
+
+
+def tearDownModule():
+    _camera_z_config_patch.stop()
+
+
 def _fake_depth_worker(connection):
     connection.send(("ready", None))
     while True:
@@ -318,6 +331,32 @@ class CameraLifecycleTests(unittest.TestCase):
 
 
 class CenterDepthTests(unittest.TestCase):
+    def test_configured_camera_z_controls_projection_and_height(self):
+        class Value:
+            def __init__(self):
+                self.value = None
+
+            def set(self, value):
+                self.value = value
+
+        app = SimpleNamespace(
+            camera_z_mm=700,
+            last_depth=np.full((FRAME_H, FRAME_W), 630, dtype=np.uint16),
+            center_depth=Value(),
+            object_height=Value(),
+            box_px={key: Value() for key in BOX_KEYS},
+            box_mm={key: Value() for key in BOX_KEYS},
+        )
+        box = SimpleNamespace(cx=200, cy=100, angle=0, corners=np.array(
+            [[180, 90], [220, 90], [220, 110], [180, 110]]
+        ))
+
+        TeachPendant._update_box_panel(app, [box], off_x=80, work_w=640)
+
+        expected_x, expected_y = pixel_to_mm(200, 100, 700, 640, FRAME_H)
+        self.assertEqual(app.camera_point, (expected_x, expected_y, 700))
+        self.assertEqual(app.box_mm["Z"].value, "700")
+        self.assertEqual(app.object_height.value, "70.0 mm")
     def test_full_frame_and_center_crop_produce_same_camera_coordinates(self):
         # Source pixel (900, 300) in a 1280×720 frame, at the same assumed depth.
         full = pixel_to_mm(450, 150, 655, 640, 360)
@@ -348,6 +387,7 @@ class CenterDepthTests(unittest.TestCase):
                 self.value = value
 
         app = SimpleNamespace(
+            camera_z_mm=655,
             last_depth=None,
             center_depth=Value(),
             object_height=Value(),
@@ -375,6 +415,7 @@ class CenterDepthTests(unittest.TestCase):
 
         app = SimpleNamespace(
             last_depth=np.full((FRAME_H, FRAME_W), 1000, dtype=np.uint16),
+            camera_z_mm=655,
             center_depth=Value(),
             object_height=Value(),
             box_px={key: Value() for key in BOX_KEYS},
@@ -404,7 +445,7 @@ class CenterDepthTests(unittest.TestCase):
         self.assertEqual(app.center_depth.value, "tâm không có tín hiệu depth")
         self.assertEqual(app.box_mm["Z"].value, "655")
         self.assertEqual(app.camera_point[2], 655)
-        self.assertEqual(app.box_mm["W"].value, "-")
+        self.assertEqual((app.box_mm["W"].value, app.box_mm["H"].value), ("67.1", "33.6"))
         self.assertEqual(app.object_height.value, "-")
         app.last_depth[95:106, 115:126] = 550
         TeachPendant._update_box_panel(app, [box], off_x=80, work_w=640)
@@ -431,20 +472,15 @@ class CenterDepthTests(unittest.TestCase):
         self.assertIsNone(app.camera_point)
         self.assertEqual(app.object_height.value, "-")
 
-    def test_snapshot_uses_fixed_z_and_real_depth_for_box_size(self):
+    def test_snapshot_uses_configured_z_for_box_size(self):
         box = SimpleNamespace(cx=200, cy=100, angle=0, conf=None, corners=np.array(
             [[180, 90], [220, 90], [220, 110], [180, 110]]
         ))
-        app = SimpleNamespace(last_depth=np.full((FRAME_H, FRAME_W), 630, dtype=np.uint16))
-        measured = TeachPendant._measure_box(app, box, off_x=80, work_w=640)
-        self.assertEqual(measured["z_mm"], 655)
-        self.assertAlmostEqual(measured["x_mm"], -201.3060906)
-        self.assertIsNotNone(measured["w_mm"])
-        app.last_depth = None
-        no_depth = TeachPendant._measure_box(app, box, off_x=80, work_w=640)
-        self.assertEqual(no_depth["z_mm"], 655)
-        self.assertEqual(no_depth["x_mm"], measured["x_mm"])
-        self.assertIsNone(no_depth["w_mm"])
+        app = SimpleNamespace(camera_z_mm=700)
+        measured = TeachPendant._measure_box(app, box, work_w=640)
+        self.assertEqual(measured["z_mm"], 700)
+        self.assertEqual(measured["x_mm"], pixel_to_mm(200, 100, 700, 640, FRAME_H)[0])
+        np.testing.assert_allclose((measured["w_mm"], measured["h_mm"]), (71.71, 35.85), atol=0.01)
 
     def test_transform_realtime_receives_fixed_z_only_from_running_camera(self):
         class Sheet:
@@ -478,6 +514,7 @@ class CenterDepthTests(unittest.TestCase):
 
         app = SimpleNamespace(
             last_depth=np.full((FRAME_H, FRAME_W), 1000, dtype=np.uint16),
+            camera_z_mm=655,
             center_depth=Value(),
             object_height=Value(),
             box_px={key: Value() for key in BOX_KEYS},
@@ -541,6 +578,29 @@ class ZoneTests(unittest.TestCase):
                     app._yolo_warmup.result(timeout=5)
                 except Exception:
                     pass
+            app.camera_opened = False
+            app.destroy()
+
+    def test_preloaded_yolo_detects_on_first_camera_frame(self):
+        import tkinter as tk
+
+        try:
+            app = TeachPendant()
+        except tk.TclError as exc:
+            self.skipTest(f"Tk display unavailable: {exc}")
+        try:
+            app.withdraw()
+            app.use_yolo.set(True)
+            app.yolo = SimpleNamespace(_model=object(), detect=Mock(return_value=[]))
+
+            app.preload_yolo()
+            app._yolo_warmup.result(timeout=5)
+            app.camera_opened = True
+            app._render_with_loading(np.zeros((720, 1280, 3), dtype=np.uint8), None)
+
+            self.assertEqual(app.last_render["detector"], "yolo")
+            self.assertEqual(app.yolo.detect.call_count, 2)
+        finally:
             app.camera_opened = False
             app.destroy()
 
